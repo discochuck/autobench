@@ -1,0 +1,26 @@
+{
+  "retrieval": [
+    {
+      "input": 64993,
+      "prefill": 687.0,
+      "ttft": 113.72341034799956,
+      "passed": true
+    },
+    {
+      "input": 129811,
+      "prefill": 504.1,
+      "ttft": 257.94427987700055,
+      "passed": true
+    }
+  ],
+  "gpu": {
+    "peak_board_mib": 15423.16015625,
+    "limit_mib": 16384,
+    "reason": "engine exit",
+    "engine_exit": 0
+  },
+  "gpu_pass": true,
+  "pi_pass": true,
+  "passed": true,
+  "status": "Both cold gateway requests returned the exact code. The 16 GiB guard and Pi file-read smoke test passed."
+}

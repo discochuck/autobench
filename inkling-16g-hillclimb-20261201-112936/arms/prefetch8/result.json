@@ -1,0 +1,35 @@
+{
+  "name": "prefetch8",
+  "valid": true,
+  "returncode": 0,
+  "peak_mib": 15780.30078125,
+  "guard": {
+    "peak_mib": 15780.30078125,
+    "limit_mib": 16384,
+    "guard_errors": [],
+    "returncode": 0
+  },
+  "startup_s": 4.973003936000168,
+  "power_before": [
+    "Online",
+    "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)"
+  ],
+  "power_after": [
+    "Online",
+    "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)"
+  ],
+  "timings": {
+    "3616": {
+      "decode": 36.36990455476281,
+      "prefill": 1134.7161741133737,
+      "ttft": 3.1880199094998716,
+      "n": 6
+    },
+    "15904": {
+      "decode": 35.41634739724027,
+      "prefill": 1022.8948052275764,
+      "ttft": 15.552909656000338,
+      "n": 2
+    }
+  }
+}

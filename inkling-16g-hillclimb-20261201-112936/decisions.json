@@ -1,0 +1,56 @@
+[
+  {
+    "name": "chunk5120",
+    "accepted": false,
+    "first": {
+      "accepted": false,
+      "exact": false,
+      "change_vs_faster_control_pct": {
+        "3616/decode": -2.609,
+        "3616/prefill": -1.515,
+        "3616/ttft": -1.517,
+        "15904/decode": -6.22,
+        "15904/prefill": -2.144,
+        "15904/ttft": -2.161
+      },
+      "headroom_mib": 481.19140625
+    },
+    "repeat": null
+  },
+  {
+    "name": "reserve960",
+    "accepted": false,
+    "first": {
+      "accepted": false,
+      "exact": true,
+      "change_vs_faster_control_pct": {
+        "3616/decode": 0.603,
+        "3616/prefill": -0.066,
+        "3616/ttft": -0.066,
+        "15904/decode": 1.198,
+        "15904/prefill": -0.093,
+        "15904/ttft": -0.092
+      },
+      "headroom_mib": 415.703125
+    },
+    "repeat": null
+  },
+  {
+    "name": "prefetch8",
+    "accepted": false,
+    "first": {
+      "accepted": false,
+      "exact": true,
+      "change_vs_faster_control_pct": {
+        "3616/decode": -47.182,
+        "3616/prefill": -0.213,
+        "3616/ttft": -0.213,
+        "15904/decode": -45.209,
+        "15904/prefill": 0.133,
+        "15904/ttft": 0.133
+      },
+      "headroom_mib": 603.69921875
+    },
+    "repeat": null
+  }
+]

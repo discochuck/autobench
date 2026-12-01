@@ -1,0 +1,24 @@
+{
+  "argv": [
+    "/engine/maya-ik2",
+    "--model",
+    "/weights/Inkling-2-Mini-Abliterated-Aggressive-UD-Q4_K_XL.gguf",
+    "--serve",
+    "--ctx",
+    "131072",
+    "--chunk",
+    "4096",
+    "--eos",
+    "200006",
+    "--drafting",
+    "off"
+  ],
+  "env": {
+    "IK2_KV": "fp8",
+    "IK2_WARM": "/study/decode-profile.bin",
+    "IK2_ROOM_MB": "1152",
+    "IK2_LT_STORE": "/study/lt-picks.txt",
+    "IK2_STAGE": "32",
+    "IK2_AHEAD": "8"
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "name": "control-start",
+  "valid": true,
+  "returncode": 0,
+  "peak_mib": 15777.7890625,
+  "guard": {
+    "peak_mib": 15777.7890625,
+    "limit_mib": 16384,
+    "guard_errors": [],
+    "returncode": 0
+  },
+  "startup_s": 11.418485305000104,
+  "power_before": [
+    "Online",
+    "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)"
+  ],
+  "power_after": [
+    "Online",
+    "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)"
+  ],
+  "timings": {
+    "3616": {
+      "decode": 69.0894825480489,
+      "prefill": 1144.0883078481024,
+      "ttft": 3.1619277005002004,
+      "n": 6
+    },
+    "15904": {
+      "decode": 64.79517569584564,
+      "prefill": 1027.625971862166,
+      "ttft": 15.48108716600018,
+      "n": 2
+    }
+  }
+}

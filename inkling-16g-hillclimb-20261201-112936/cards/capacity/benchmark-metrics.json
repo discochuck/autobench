@@ -1,0 +1,237 @@
+{
+  "schema_version": 1,
+  "allocated_context_tokens": 131072,
+  "memory_guard_mib": 16384,
+  "drafting": "off",
+  "engine": "Maya v1.1.87",
+  "model": "Inkling 2 Mini Abliterated Aggressive UD-Q4_K_XL",
+  "kicker": "RX 9070 XT · Maya v1.1.87 · 128K allocated",
+  "title": "Inkling populated context sweep",
+  "description": "Inkling 2 Mini Abliterated Aggressive UD-Q4_K_XL with FP8 KV, one slot, and drafting off.",
+  "sections": [
+    {
+      "title": "Decode (output tok/s)",
+      "caption": "Median of uncached samples with a 131,072-token allocation.",
+      "columns": [
+        "capacity-control"
+      ],
+      "rows": [
+        {
+          "label": "3,616 input tokens",
+          "values": [
+            64.49914909471713
+          ],
+          "counts": [
+            1
+          ]
+        },
+        {
+          "label": "7,712 input tokens",
+          "values": [
+            66.42374690001189
+          ],
+          "counts": [
+            1
+          ]
+        },
+        {
+          "label": "15,904 input tokens",
+          "values": [
+            64.14510342435474
+          ],
+          "counts": [
+            1
+          ]
+        },
+        {
+          "label": "32,288 input tokens",
+          "values": [
+            61.75476948701897
+          ],
+          "counts": [
+            1
+          ]
+        },
+        {
+          "label": "65,056 input tokens",
+          "values": [
+            55.38981082673875
+          ],
+          "counts": [
+            1
+          ]
+        },
+        {
+          "label": "130,592 input tokens",
+          "values": [
+            49.65636953597856
+          ],
+          "counts": [
+            1
+          ]
+        }
+      ],
+      "digits": 2
+    },
+    {
+      "title": "Cold prefill (input tok/s)",
+      "caption": "Median of uncached samples with a 131,072-token allocation.",
+      "columns": [
+        "capacity-control"
+      ],
+      "rows": [
+        {
+          "label": "3,616 input tokens",
+          "values": [
+            973.5871408955063
+          ],
+          "counts": [
+            1
+          ]
+        },
+        {
+          "label": "7,712 input tokens",
+          "values": [
+            1097.8248491060244
+          ],
+          "counts": [
+            1
+          ]
+        },
+        {
+          "label": "15,904 input tokens",
+          "values": [
+            1022.916572869299
+          ],
+          "counts": [
+            1
+          ]
+        },
+        {
+          "label": "32,288 input tokens",
+          "values": [
+            893.7063014487298
+          ],
+          "counts": [
+            1
+          ]
+        },
+        {
+          "label": "65,056 input tokens",
+          "values": [
+            710.967340047102
+          ],
+          "counts": [
+            1
+          ]
+        },
+        {
+          "label": "130,592 input tokens",
+          "values": [
+            506.32636555591137
+          ],
+          "counts": [
+            1
+          ]
+        }
+      ],
+      "digits": 2
+    },
+    {
+      "title": "Client TTFT (s)",
+      "caption": "Median of uncached samples with a 131,072-token allocation.",
+      "columns": [
+        "capacity-control"
+      ],
+      "rows": [
+        {
+          "label": "3,616 input tokens",
+          "values": [
+            3.7160917379997045
+          ],
+          "counts": [
+            1
+          ]
+        },
+        {
+          "label": "7,712 input tokens",
+          "values": [
+            7.029035292000117
+          ],
+          "counts": [
+            1
+          ]
+        },
+        {
+          "label": "15,904 input tokens",
+          "values": [
+            15.553194066999822
+          ],
+          "counts": [
+            1
+          ]
+        },
+        {
+          "label": "32,288 input tokens",
+          "values": [
+            36.13897084999917
+          ],
+          "counts": [
+            1
+          ]
+        },
+        {
+          "label": "65,056 input tokens",
+          "values": [
+            91.52341112399972
+          ],
+          "counts": [
+            1
+          ]
+        },
+        {
+          "label": "130,592 input tokens",
+          "values": [
+            257.95936932100085
+          ],
+          "counts": [
+            1
+          ]
+        }
+      ],
+      "digits": 2
+    },
+    {
+      "title": "Whole-board GPU memory and startup",
+      "caption": "HIP stop threshold of 16,384 MiB.",
+      "columns": [
+        "capacity-control"
+      ],
+      "rows": [
+        {
+          "label": "Peak board memory (MiB)",
+          "values": [
+            15778.80859375
+          ]
+        },
+        {
+          "label": "Time to engine readiness (s)",
+          "values": [
+            4.639831614999821
+          ]
+        }
+      ],
+      "digits": 2
+    }
+  ],
+  "details": [
+    [
+      "Outcome",
+      "Native single-request timings, 128-token output cap. The arm was interrupted after the sweep. Its peak is the maximum surviving sample."
+    ]
+  ],
+  "sources": [
+    "../../ledger.jsonl",
+    "../../PLAN.md"
+  ]
+}

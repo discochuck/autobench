@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "kicker": "RX 9070 XT · Maya v1.1.87 · 128K allocated",
+  "title": "Inkling gateway retrieval",
+  "description": "Inkling 2 Mini Abliterated Aggressive UD-Q4_K_XL, FP8 KV, one slot.",
+  "allocated_context_tokens": 131072,
+  "sections": [
+    {
+      "title": "Exact retrieval prefill",
+      "caption": "Cold gateway requests with 131,072 tokens allocated.",
+      "columns": [
+        "Maya v1.1.87 · deployed / drafting off"
+      ],
+      "rows": [
+        {
+          "label": "64,993 input tokens",
+          "values": [
+            687.0
+          ],
+          "counts": [
+            1
+          ]
+        },
+        {
+          "label": "129,811 input tokens",
+          "values": [
+            504.1
+          ],
+          "counts": [
+            1
+          ]
+        }
+      ],
+      "digits": 2
+    },
+    {
+      "title": "Exact retrieval client TTFT",
+      "caption": "Seconds. The first request includes gateway startup.",
+      "columns": [
+        "Maya v1.1.87 · deployed / drafting off"
+      ],
+      "rows": [
+        {
+          "label": "64,993 input tokens",
+          "values": [
+            113.72341034799956
+          ],
+          "counts": [
+            1
+          ]
+        },
+        {
+          "label": "129,811 input tokens",
+          "values": [
+            257.94427987700055
+          ],
+          "counts": [
+            1
+          ]
+        }
+      ],
+      "digits": 2
+    },
+    {
+      "title": "GPU peak",
+      "caption": "MiB sampled by the gateway guard.",
+      "columns": [
+        "Maya v1.1.87 · deployed / drafting off"
+      ],
+      "rows": [
+        {
+          "label": "Whole-board memory",
+          "values": [
+            15423.16015625
+          ]
+        }
+      ],
+      "digits": 2
+    }
+  ],
+  "details": [
+    [
+      "Result",
+      "Both cold gateway requests returned the exact code. The 16 GiB guard and Pi file-read smoke test passed."
+    ]
+  ],
+  "sources": [
+    "../../gateway-qualification/summary.json"
+  ]
+}

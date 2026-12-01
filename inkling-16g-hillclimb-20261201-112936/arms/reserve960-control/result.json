@@ -1,0 +1,35 @@
+{
+  "name": "reserve960-control",
+  "valid": true,
+  "returncode": 0,
+  "peak_mib": 15778.8046875,
+  "guard": {
+    "peak_mib": 15778.8046875,
+    "limit_mib": 16384,
+    "guard_errors": [],
+    "returncode": 0
+  },
+  "startup_s": 4.91193589500017,
+  "power_before": [
+    "Online",
+    "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)"
+  ],
+  "power_after": [
+    "Online",
+    "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)"
+  ],
+  "timings": {
+    "3616": {
+      "decode": 68.85880482664513,
+      "prefill": 1135.0729988079936,
+      "ttft": 3.1869897329993364,
+      "n": 6
+    },
+    "15904": {
+      "decode": 64.63841158461187,
+      "prefill": 1021.3849861653416,
+      "ttft": 15.576041403500312,
+      "n": 2
+    }
+  }
+}

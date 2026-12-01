@@ -1,0 +1,44 @@
+{
+  "cap_mib": 16384,
+  "window": 131072,
+  "draft": "off",
+  "panel": [
+    [
+      "4096",
+      128
+    ],
+    [
+      "hold-maintenance",
+      128
+    ],
+    [
+      "hold-software",
+      128
+    ],
+    [
+      "4096",
+      128
+    ],
+    [
+      "hold-maintenance",
+      128
+    ],
+    [
+      "hold-software",
+      128
+    ],
+    [
+      "16384",
+      128
+    ],
+    [
+      "16384",
+      128
+    ]
+  ],
+  "room": 1152,
+  "chunk": 5120,
+  "env": {
+    "IK2_STAGE": "32"
+  }
+}

@@ -1,0 +1,70 @@
+{
+  "capacity-control": {
+    "arithmetic": {
+      "passed": true,
+      "answer": "42",
+      "expected": "42",
+      "input": 27,
+      "prefill": 133.399209486166,
+      "ttft": 0.20287534899944148,
+      "output": 29,
+      "finish": "stop"
+    },
+    "held-reason": {
+      "passed": true,
+      "answer": "336",
+      "expected": "336",
+      "input": 50,
+      "prefill": 203.9151712887439,
+      "ttft": 0.2457038719985576,
+      "output": 63,
+      "finish": "stop"
+    },
+    "held-tool": {
+      "passed": true,
+      "answer": {
+        "name": "lookup_station",
+        "args": {
+          "station": "Cedar"
+        }
+      },
+      "expected": {
+        "name": "lookup_station",
+        "args": {
+          "station": "Cedar"
+        }
+      },
+      "input": 123,
+      "prefill": 216.3207879001055,
+      "ttft": 0.5690857419995154,
+      "output": 59,
+      "finish": "stop"
+    },
+    "held-tool-result": {
+      "passed": true,
+      "answer": "ZY79H",
+      "expected": "ZY79H",
+      "input": 170,
+      "prefill": 302.9762965603279,
+      "ttft": 0.5616080409999995,
+      "output": 45,
+      "finish": "stop"
+    },
+    "retrieve-half": {
+      "passed": false,
+      "answer": "",
+      "expected": "ZEBRA-616759",
+      "input": 65043,
+      "prefill": 709.768026556147,
+      "ttft": 91.65805882899986,
+      "output": 64,
+      "finish": "length"
+    },
+    "retrieve-near-full": {
+      "input": 130589,
+      "passed": false,
+      "prefill": null,
+      "finish": "interrupted"
+    }
+  }
+}

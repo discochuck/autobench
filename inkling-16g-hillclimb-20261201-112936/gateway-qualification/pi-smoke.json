@@ -1,0 +1,22 @@
+{
+  "model": "maya-local/inkling-2-mini-maya-q4",
+  "transport": "Pi RPC through local gateway",
+  "gpu": "RX 9070 XT",
+  "context": 131072,
+  "health": {
+    "model": "inkling-2-mini-maya-q4",
+    "max_context": 131072,
+    "status": "ok"
+  },
+  "arithmetic": "42",
+  "tool": "read",
+  "actual_tool_calls": [
+    {
+      "name": "read",
+      "args": {
+        "path": "station.txt"
+      }
+    }
+  ],
+  "exact_file_answer": true
+}

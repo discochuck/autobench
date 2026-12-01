@@ -1,0 +1,1236 @@
+maya-ik2: 24 layers (20 sliding), 128 experts (8 a token), width 2304, vocab 200058; 1 shards
+looped: layers 6 .. 17 run 3 times - 48 layer visits a token; message gates of rank 64
+experts 14.7 GiB, dense weights 1.1 GiB as blocks, K / V cache 2.4 GiB, 14.8 GiB free: the experts in host memory, a tier of them in VRAM, the rest fetched by the GPU
+layout: unsloth's GGUF_shard_rewrite (llama.cpp master)
+kv cache: FP8 E4M3 (2.39 GiB across 48 layer visits)
+dense weights in VRAM: 0.9 s; GPU 0: 11.0 GiB of 15.8 free
+experts in pinned (mmap+register) memory: 14.7 GiB; allocating 0.0 s, reading 2.5 s (5.78 GiB/s), pinning 0.1 s
+expert cache, GPU 0: 1692 slots across 2 pools (7.5 GiB); load 4.1 s in all
+  pool 0: 1574 slots of 4.3 MiB (6.6 GiB, 20 layers)
+  pool 1: 118 slots of 8.1 MiB (0.9 GiB, 4 layers)
+warm: 1692 experts (7.5 GiB) copied in 0.3 s
+kv lending: 16 buffers of 0.12 GiB lend their unused rows to experts (given back as the context grows)
+offload: 1692 of 3072 experts in VRAM (7.5 GiB), the rest fetched by the GPU from pinned host memory through 2 staging pools (0.39 GiB); tokens take the resident path's launches, a CUDA graph each
+INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=fp8 ctx=131072 gpus=1 dspark=0 lookup=0 drafting=off experts=3072 parallel=1 watchdog_s=600 path=offload starts=1 think=1 lane=0
+VRAM dev=0 pci=0000:03:00.0 total=16977985536 free=1137786880 weights=1543106560 kv=2566914048 kv_ram=0 pool=8048222208 act=2513371656 prompt=0 drafter=0 window=0
+READY 131072 stop
+PP 1 1 41 24.5 0
+T 13
+STAT tok_s=3755.9 ms_tok=0.27 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.7005 ram_fetch=115.00 cpu=0.00 disk=0 promo=0 kv_used=1 kv_cap=131072 kv_gb=2.57
+DONE 1 1 48.0 0.6 length 0 0 0 0 0
+PP 3616 3616 3692 979.5 0
+T 200001
+T 200008
+T 371
+T 150409
+T 150008
+T 151089
+T 149878
+T 150317
+T 150299
+T 149879
+T 196980
+T 41938
+T 151481
+T 1
+T 157358
+T 11
+T 150154
+T 157609
+T 196980
+T 268
+T 177435
+T 154345
+T 149876
+T 158897
+T 155478
+T 152836
+T 149876
+T 170342
+T 159622
+T 149880
+T 156402
+T 172476
+STAT tok_s=64.5 ms_tok=15.50 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9521 ram_fetch=18.38 cpu=0.00 disk=0 promo=0 kv_used=3648 kv_cap=131072 kv_gb=2.57
+T 150066
+T 150903
+T 149876
+T 152147
+T 153103
+T 13
+T 1
+T 149917
+T 172476
+T 150107
+T 166733
+T 149920
+T 220
+T 15
+T 149882
+T 220
+T 68529
+T 11
+T 150126
+T 150387
+T 149882
+T 220
+T 15
+T 149922
+T 151481
+T 220
+T 69910
+T 11
+T 149880
+T 160925
+T 13
+T 68014
+STAT tok_s=67.4 ms_tok=14.84 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9545 ram_fetch=17.47 cpu=0.00 disk=0 promo=0 kv_used=3680 kv_cap=131072 kv_gb=2.57
+T 2918
+T 149991
+T 150927
+T 149922
+T 149876
+T 153399
+T 25
+T 198
+T 12
+T 175552
+T 220
+T 15
+T 12
+T 68529
+T 25
+T 172476
+T 82
+T 220
+T 15
+T 12
+T 68529
+T 196976
+T 69910
+T 155911
+T 8
+T 198
+T 12
+T 159161
+T 220
+T 69910
+T 25
+T 172476
+STAT tok_s=66.4 ms_tok=15.05 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9482 ram_fetch=19.91 cpu=0.00 disk=0 promo=0 kv_used=3712 kv_cap=131072 kv_gb=2.57
+T 220
+T 15
+T 198
+T 12
+T 159161
+T 220
+T 69663
+T 25
+T 172476
+T 220
+T 16
+T 198
+T 12
+T 197017
+T 198
+T 12
+T 159161
+T 220
+T 73458
+T 25
+T 172476
+T 220
+T 68623
+T 196976
+T 2201
+T 220
+T 73458
+T 196973
+T 220
+T 69910
+T 196977
+T 220
+STAT tok_s=61.9 ms_tok=16.15 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9093 ram_fetch=33.75 cpu=0.00 disk=0 promo=0 kv_used=3743 kv_cap=131072 kv_gb=2.57
+DONE 128 3616 3714.1 1969.7 length 0 0 0 45904 48768
+PP 1 1 19 51.4 0
+T 13
+STAT tok_s=3308.1 ms_tok=0.30 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.8125 ram_fetch=72.00 cpu=0.00 disk=0 promo=0 kv_used=1 kv_cap=131072 kv_gb=2.57
+DONE 1 1 26.3 0.6 length 0 0 0 0 0
+PP 4096 7712 3512 1166.4 0
+PP 7712 7712 7007 1100.7 0
+T 200001
+T 200008
+T 371
+T 150409
+T 150008
+T 151089
+T 149878
+T 150317
+T 150299
+T 149879
+T 196980
+T 41938
+T 151481
+T 1
+T 157358
+T 11
+T 150154
+T 157609
+T 196980
+T 268
+T 177435
+T 154345
+T 149876
+T 158897
+T 155478
+T 152836
+T 149876
+T 170342
+T 159622
+T 149880
+T 156402
+T 172476
+STAT tok_s=66.2 ms_tok=15.11 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9533 ram_fetch=17.94 cpu=0.00 disk=0 promo=0 kv_used=7744 kv_cap=131072 kv_gb=2.57
+T 149977
+T 150903
+T 149876
+T 152147
+T 153103
+T 13
+T 1
+T 149917
+T 172476
+T 82
+T 153717
+T 149920
+T 220
+T 15
+T 149882
+T 220
+T 68529
+T 11
+T 150126
+T 156063
+T 13
+T 150939
+T 149914
+T 220
+T 83795
+T 155911
+T 196976
+T 15
+T 12
+T 84349
+T 8
+T 13
+STAT tok_s=63.1 ms_tok=15.84 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9478 ram_fetch=20.03 cpu=0.00 disk=0 promo=0 kv_used=7776 kv_cap=131072 kv_gb=2.57
+T 149917
+T 150377
+T 25
+T 196980
+T 100887
+T 149881
+T 155443
+T 150202
+T 149878
+T 153663
+T 264
+T 150127
+T 150054
+T 150152
+T 156922
+T 149882
+T 150315
+T 149880
+T 159309
+T 149876
+T 150757
+T 158897
+T 153663
+T 13
+T 1
+T 68014
+T 1072
+T 153462
+T 150183
+T 149878
+T 153399
+T 14
+STAT tok_s=67.0 ms_tok=14.93 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9621 ram_fetch=14.56 cpu=0.00 disk=0 promo=0 kv_used=7808 kv_cap=131072 kv_gb=2.57
+T 47508
+T 150377
+T 13
+T 149917
+T 155911
+T 149914
+T 170308
+T 149878
+T 175755
+T 153717
+T 149879
+T 172476
+T 82
+T 220
+T 15
+T 12
+T 68529
+T 13
+T 149917
+T 152103
+T 149884
+T 149882
+T 152198
+T 150202
+T 149878
+T 153663
+T 264
+T 150127
+T 150054
+T 150152
+T 156922
+T 149882
+STAT tok_s=72.1 ms_tok=13.88 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9778 ram_fetch=8.25 cpu=0.00 disk=0 promo=0 kv_used=7839 kv_cap=131072 kv_gb=2.57
+DONE 128 7712 7024.8 1912.8 length 0 0 0 46823 48768
+PP 1 1 20 50.5 0
+T 13
+STAT tok_s=3696.8 ms_tok=0.27 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.8073 ram_fetch=74.00 cpu=0.00 disk=0 promo=0 kv_used=1 kv_cap=131072 kv_gb=2.57
+DONE 1 1 26.3 0.6 length 0 0 0 0 0
+PP 4096 15904 3499 1170.6 0
+PP 8192 15904 7352 1114.3 0
+PP 12288 15904 11492 1069.3 0
+PP 15904 15904 15520 1024.8 0
+T 200001
+T 200008
+T 371
+T 150409
+T 150008
+T 151089
+T 149878
+T 150317
+T 150299
+T 149879
+T 196980
+T 41938
+T 151481
+T 1
+T 157358
+T 11
+T 150154
+T 157609
+T 196980
+T 268
+T 177435
+T 154345
+T 149876
+T 158897
+T 155478
+T 152836
+T 149876
+T 170342
+T 159622
+T 149880
+T 156402
+T 172476
+STAT tok_s=63.9 ms_tok=15.64 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9486 ram_fetch=19.72 cpu=0.00 disk=0 promo=0 kv_used=15936 kv_cap=131072 kv_gb=2.57
+T 149977
+T 150903
+T 149876
+T 152147
+T 153103
+T 13
+T 1
+T 150860
+T 151974
+T 25
+T 196980
+T 100887
+T 149881
+T 155443
+T 150202
+T 149878
+T 153663
+T 264
+T 150127
+T 150054
+T 150152
+T 156922
+T 149882
+T 150315
+T 149880
+T 159309
+T 149876
+T 150757
+T 158897
+T 153663
+T 13
+T 1
+STAT tok_s=64.8 ms_tok=15.43 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9541 ram_fetch=17.62 cpu=0.00 disk=0 promo=0 kv_used=15968 kv_cap=131072 kv_gb=2.57
+T 68014
+T 1072
+T 153462
+T 150183
+T 149878
+T 153399
+T 12
+T 69202
+T 150377
+T 13
+T 149917
+T 155911
+T 153717
+T 150225
+T 172476
+T 82
+T 220
+T 15
+T 12
+T 68529
+T 190032
+T 13
+T 151217
+T 6
+T 82
+T 151457
+T 25
+T 155911
+T 220
+T 15
+T 12
+T 68529
+STAT tok_s=66.0 ms_tok=15.16 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9575 ram_fetch=16.31 cpu=0.00 disk=0 promo=0 kv_used=16000 kv_cap=131072 kv_gb=2.57
+T 196976
+T 69910
+T 155911
+T 8
+T 150054
+T 172476
+T 82
+T 220
+T 15
+T 12
+T 68529
+T 13
+T 159161
+T 220
+T 69910
+T 152774
+T 172476
+T 220
+T 15
+T 11
+T 151481
+T 220
+T 69663
+T 172476
+T 220
+T 16
+T 11
+T 197017
+T 151481
+T 220
+T 71191
+T 172476
+STAT tok_s=63.9 ms_tok=15.65 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9285 ram_fetch=26.59 cpu=0.00 disk=0 promo=0 kv_used=16031 kv_cap=131072 kv_gb=2.57
+DONE 128 15904 15547.7 1980.5 length 0 0 0 46200 48768
+PP 1 1 19 51.4 0
+T 13
+STAT tok_s=4244.2 ms_tok=0.24 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.8099 ram_fetch=73.00 cpu=0.00 disk=0 promo=0 kv_used=1 kv_cap=131072 kv_gb=2.57
+DONE 1 1 24.8 0.6 length 0 0 0 0 0
+PP 4096 32288 3500 1170.3 0
+PP 8192 32288 7358 1113.4 0
+PP 12288 32288 11512 1067.4 0
+PP 16384 32288 15948 1027.3 0
+PP 20480 32288 20677 990.5 0
+PP 24576 32288 25712 955.8 0
+PP 28672 32288 31032 923.9 0
+PP 32288 32288 36109 894.2 0
+T 200001
+T 200008
+T 371
+T 150409
+T 150008
+T 151089
+T 149878
+T 150317
+T 150299
+T 149879
+T 196980
+T 1761
+T 155907
+T 1
+T 149984
+T 149914
+T 149971
+T 170308
+T 165407
+T 25
+T 196980
+T 41938
+T 151481
+T 149977
+T 25
+T 149876
+T 177435
+T 154345
+T 149876
+T 158897
+T 155478
+T 152836
+STAT tok_s=60.9 ms_tok=16.42 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9455 ram_fetch=20.94 cpu=0.00 disk=0 promo=0 kv_used=32320 kv_cap=131072 kv_gb=2.57
+T 149876
+T 170342
+T 159622
+T 149880
+T 156402
+T 172476
+T 149977
+T 150903
+T 149876
+T 152147
+T 153103
+T 13
+T 1
+T 68014
+T 2487
+T 151974
+T 25
+T 196980
+T 100887
+T 149881
+T 155443
+T 150202
+T 149878
+T 153663
+T 264
+T 150127
+T 150054
+T 150152
+T 156922
+T 149882
+T 150315
+T 149880
+STAT tok_s=60.9 ms_tok=16.42 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9435 ram_fetch=21.69 cpu=0.00 disk=0 promo=0 kv_used=32352 kv_cap=131072 kv_gb=2.57
+T 159309
+T 149876
+T 150757
+T 158897
+T 153663
+T 13
+T 1
+T 68014
+T 1072
+T 153462
+T 150183
+T 149878
+T 169730
+T 150554
+T 12
+T 81783
+T 150377
+T 13
+T 149917
+T 155907
+T 149914
+T 149919
+T 120065
+T 11
+T 150022
+T 149876
+T 150452
+T 150956
+T 149884
+T 149876
+T 172476
+T 150107
+STAT tok_s=64.0 ms_tok=15.63 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9663 ram_fetch=12.94 cpu=0.00 disk=0 promo=0 kv_used=32384 kv_cap=131072 kv_gb=2.57
+T 11
+T 149984
+T 166733
+T 149920
+T 220
+T 15
+T 149882
+T 220
+T 68529
+T 190032
+T 13
+T 151217
+T 6
+T 82
+T 150927
+T 149922
+T 149876
+T 153399
+T 25
+T 68014
+T 12
+T 175552
+T 220
+T 15
+T 12
+T 68529
+T 25
+T 172476
+T 82
+T 220
+T 15
+T 12
+STAT tok_s=63.3 ms_tok=15.80 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9428 ram_fetch=21.28 cpu=0.00 disk=0 promo=0 kv_used=32415 kv_cap=131072 kv_gb=2.57
+DONE 128 32288 36128.2 2057.2 length 0 0 0 46309 48768
+PP 1 1 19 53.3 0
+T 13
+STAT tok_s=3502.8 ms_tok=0.29 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.8229 ram_fetch=68.00 cpu=0.00 disk=0 promo=0 kv_used=1 kv_cap=131072 kv_gb=2.57
+DONE 1 1 24.5 0.6 length 0 0 0 0 0
+PP 4096 65056 3509 1167.4 0
+PP 8192 65056 7367 1111.9 0
+PP 12288 65056 11519 1066.7 0
+PP 16384 65056 15954 1027.0 0
+PP 20480 65056 20682 990.2 0
+PP 24576 65056 25700 956.2 0
+PP 28672 65056 31028 924.1 0
+PP 32768 65056 36642 894.3 0
+PP 36864 65056 42542 866.5 0
+PP 40960 65056 48771 839.9 0
+PP 45056 65056 55269 815.2 0
+PP 49152 65056 62088 791.7 0
+PP 53248 65056 69191 769.6 0
+PP 57344 65056 76589 748.7 0
+PP 61440 65056 84276 729.0 0
+PP 65056 65056 91485 711.1 0
+T 200001
+T 200008
+T 371
+T 150409
+T 150008
+T 151089
+T 149878
+T 150399
+T 150317
+T 150299
+T 149879
+T 196980
+T 1761
+T 155907
+T 1
+T 149984
+T 149914
+T 149971
+T 170308
+T 165407
+T 25
+T 196980
+T 41938
+T 151481
+T 149977
+T 25
+T 149876
+T 177435
+T 154345
+T 149876
+T 158897
+T 155478
+STAT tok_s=56.8 ms_tok=17.60 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9386 ram_fetch=23.59 cpu=0.00 disk=0 promo=0 kv_used=65088 kv_cap=131072 kv_gb=2.57
+T 152836
+T 149876
+T 170342
+T 159622
+T 149880
+T 156402
+T 172476
+T 150066
+T 150903
+T 149876
+T 152147
+T 153103
+T 13
+T 1
+T 68014
+T 2487
+T 151974
+T 25
+T 196980
+T 100887
+T 149881
+T 155443
+T 150202
+T 149878
+T 153663
+T 264
+T 150127
+T 150054
+T 150152
+T 156922
+T 149882
+T 150315
+STAT tok_s=56.3 ms_tok=17.77 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9328 ram_fetch=25.81 cpu=0.00 disk=0 promo=0 kv_used=65120 kv_cap=131072 kv_gb=2.57
+T 149880
+T 159309
+T 149876
+T 150757
+T 158897
+T 153663
+T 13
+T 1
+T 68014
+T 1072
+T 153462
+T 150183
+T 149878
+T 153399
+T 12
+T 69202
+T 150377
+T 13
+T 151217
+T 149991
+T 154766
+T 149876
+T 153399
+T 149879
+T 172476
+T 150920
+T 13
+T 68014
+T 144665
+T 149922
+T 149876
+T 155911
+STAT tok_s=57.5 ms_tok=17.39 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9539 ram_fetch=17.72 cpu=0.00 disk=0 promo=0 kv_used=65152 kv_cap=131072 kv_gb=2.57
+T 25
+T 198
+T 12
+T 159161
+T 220
+T 15
+T 25
+T 172476
+T 220
+T 15
+T 198
+T 12
+T 159161
+T 220
+T 16
+T 25
+T 172476
+T 220
+T 16
+T 198
+T 12
+T 197017
+T 198
+T 12
+T 159161
+T 220
+T 68529
+T 25
+T 172476
+T 220
+T 68529
+T 198
+STAT tok_s=52.9 ms_tok=18.91 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.8853 ram_fetch=42.66 cpu=0.00 disk=0 promo=0 kv_used=65183 kv_cap=131072 kv_gb=2.57
+DONE 128 65056 91503.5 2293.5 length 0 0 0 45255 48768
+PP 1 1 22 44.7 0
+T 13
+STAT tok_s=3941.4 ms_tok=0.25 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.7812 ram_fetch=84.00 cpu=0.00 disk=0 promo=0 kv_used=1 kv_cap=131072 kv_gb=2.57
+DONE 1 1 27.4 0.5 length 0 0 0 0 0
+PP 4096 130592 3524 1162.3 0
+PP 8192 130592 7421 1103.9 0
+PP 12288 130592 11595 1059.8 0
+PP 16384 130592 16043 1021.3 0
+PP 20480 130592 20806 984.3 0
+PP 24576 130592 25845 950.9 0
+PP 28672 130592 31193 919.2 0
+PP 32768 130592 36820 889.9 0
+PP 36864 130592 42776 861.8 0
+PP 40960 130592 48989 836.1 0
+PP 45056 130592 55500 811.8 0
+PP 49152 130592 62287 789.1 0
+PP 53248 130592 69392 767.4 0
+PP 57344 130592 76795 746.7 0
+PP 61440 130592 84516 727.0 0
+PP 65536 130592 92497 708.5 0
+PP 69632 130592 100818 690.7 0
+PP 73728 130592 109374 674.1 0
+PP 77824 130592 118236 658.2 0
+PP 81920 130592 127427 642.9 0
+PP 86016 130592 136854 628.5 0
+PP 90112 130592 146573 614.8 0
+PP 94208 130592 156583 601.7 0
+PP 98304 130592 166943 588.8 0
+PP 102400 130592 177518 576.8 0
+PP 106496 130592 188381 565.3 0
+PP 110592 130592 199489 554.4 0
+PP 114688 130592 210847 543.9 0
+PP 118784 130592 222464 533.9 0
+PP 122880 130592 234413 524.2 0
+PP 126976 130592 246623 514.9 0
+PP 130592 130592 257902 506.4 0
+T 200001
+T 200008
+T 371
+T 150409
+T 150008
+T 151089
+T 149878
+T 150399
+T 150317
+T 150299
+T 149879
+T 196980
+T 1761
+T 155907
+T 1
+T 149984
+T 149914
+T 149971
+T 170308
+T 149876
+T 150244
+T 156021
+T 149899
+T 149878
+T 156892
+T 172476
+T 150107
+T 13
+T 150860
+T 151974
+T 25
+T 196980
+STAT tok_s=51.7 ms_tok=19.35 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9361 ram_fetch=24.53 cpu=0.00 disk=0 promo=0 kv_used=130624 kv_cap=131072 kv_gb=2.57
+T 100887
+T 149881
+T 155443
+T 150202
+T 149878
+T 153663
+T 264
+T 150127
+T 150054
+T 150152
+T 156922
+T 149882
+T 150315
+T 149880
+T 159309
+T 149876
+T 150757
+T 158897
+T 153663
+T 13
+T 1
+T 68014
+T 1072
+T 153462
+T 150183
+T 149878
+T 153399
+T 160695
+T 196990
+T 150006
+T 150513
+T 150377
+STAT tok_s=51.1 ms_tok=19.57 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9336 ram_fetch=25.50 cpu=0.00 disk=0 promo=0 kv_used=130656 kv_cap=131072 kv_gb=2.57
+T 13
+T 149917
+T 155907
+T 149914
+T 153663
+T 155911
+T 220
+T 15
+T 150225
+T 220
+T 96112
+T 17
+T 196976
+T 271
+T 153462
+T 152732
+T 150590
+T 149922
+T 220
+T 96112
+T 17
+T 8
+T 13
+T 154736
+T 151481
+T 152912
+T 25
+T 196980
+T 268
+T 177435
+T 154345
+T 149876
+STAT tok_s=47.9 ms_tok=20.87 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.8922 ram_fetch=41.41 cpu=0.00 disk=0 promo=0 kv_used=130688 kv_cap=131072 kv_gb=2.57
+T 158897
+T 155478
+T 152836
+T 149876
+T 170342
+T 159622
+T 149880
+T 156402
+T 172476
+T 149977
+T 150903
+T 149876
+T 152147
+T 153103
+T 13
+T 1
+T 68014
+T 371
+T 172476
+T 150107
+T 166733
+T 25
+T 220
+T 15
+T 11
+T 16
+T 11
+T 17
+T 11
+T 145038
+T 11
+T 68529
+STAT tok_s=49.7 ms_tok=20.14 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.8965 ram_fetch=38.50 cpu=0.00 disk=0 promo=0 kv_used=130719 kv_cap=131072 kv_gb=2.57
+DONE 128 130592 257920.6 2558.2 length 0 0 0 44610 48768
+PP 1 1 26 39.0 0
+T 13
+STAT tok_s=4100.4 ms_tok=0.24 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.7083 ram_fetch=112.00 cpu=0.00 disk=0 promo=0 kv_used=1 kv_cap=131072 kv_gb=2.57
+DONE 1 1 30.5 0.5 length 0 0 0 0 0
+PP 27 27 191 141.7 0
+T 200001
+T 200008
+T 371
+T 150409
+T 159306
+T 150239
+T 149876
+T 150107
+T 13
+T 220
+T 68107
+T 196986
+T 220
+T 68105
+T 196977
+T 220
+T 68872
+T 13
+T 170289
+T 150400
+T 150130
+T 150107
+T 13
+T 200010
+T 200001
+T 200004
+T 68872
+T 200010
+T 200006
+STAT tok_s=70.6 ms_tok=14.17 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9432 ram_fetch=21.07 cpu=0.00 disk=0 promo=0 kv_used=55 kv_cap=131072 kv_gb=2.57
+DONE 29 27 202.4 411.2 stop 0 0 0 10141 10752
+PP 1 1 20 50.9 0
+T 13
+STAT tok_s=3807.1 ms_tok=0.26 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.8099 ram_fetch=73.00 cpu=0.00 disk=0 promo=0 kv_used=1 kv_cap=131072 kv_gb=2.57
+DONE 1 1 27.3 0.6 length 0 0 0 0 0
+PP 50 50 235 213.1 0
+T 200001
+T 200008
+T 46342
+T 855
+T 155380
+T 82
+T 150766
+T 183029
+T 184518
+T 82
+T 196977
+T 220
+T 73613
+T 184518
+T 82
+T 13
+T 198
+T 34625
+T 151970
+T 11
+T 220
+T 78175
+T 38617
+T 156178
+T 13
+T 198
+T 368
+T 2406
+T 149892
+T 3956
+T 196977
+T 220
+STAT tok_s=71.0 ms_tok=14.08 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9569 ram_fetch=16.56 cpu=0.00 disk=0 promo=0 kv_used=82 kv_cap=131072 kv_gb=2.57
+T 73613
+T 196973
+T 220
+T 22
+T 196973
+T 220
+T 68107
+T 196977
+T 220
+T 84416
+T 13
+T 198
+T 3598
+T 25
+T 220
+T 73613
+T 196973
+T 220
+T 68139
+T 196977
+T 220
+T 84416
+T 13
+T 155156
+T 13
+T 200010
+T 200001
+T 200004
+T 84416
+T 200010
+T 200006
+STAT tok_s=68.3 ms_tok=14.64 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9265 ram_fetch=27.32 cpu=0.00 disk=0 promo=0 kv_used=112 kv_cap=131072 kv_gb=2.57
+DONE 63 50 245.2 904.8 stop 0 0 0 22431 23808
+PP 1 1 19 52.5 0
+T 13
+STAT tok_s=3428.7 ms_tok=0.29 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.8203 ram_fetch=69.00 cpu=0.00 disk=0 promo=0 kv_used=1 kv_cap=131072 kv_gb=2.57
+DONE 1 1 26.5 0.6 length 0 0 0 0 0
+PP 123 123 556 221.2 0
+T 200001
+T 200008
+T 371
+T 150409
+T 159306
+T 149991
+T 149882
+T 150054
+T 189204
+T 62
+T 31897
+T 149882
+T 150367
+T 149876
+T 150894
+T 150406
+T 149887
+T 220
+T 46482
+T 13
+T 151217
+T 149991
+T 151272
+T 149876
+T 151955
+T 13
+T 200010
+T 200001
+T 104024
+T 62
+T 31897
+T 200049
+STAT tok_s=66.2 ms_tok=15.10 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9255 ram_fetch=28.62 cpu=0.00 disk=0 promo=0 kv_used=155 kv_cap=131072 kv_gb=2.57
+T 90
+T 1
+T 930
+T 1
+T 25
+T 1
+T 104024
+T 62
+T 31897
+T 1
+T 11
+T 1
+T 70747
+T 1
+T 25
+T 90
+T 1
+T 31897
+T 1
+T 25
+T 1
+T 46482
+T 1
+T 92
+T 92
+T 200010
+T 200006
+STAT tok_s=55.4 ms_tok=18.05 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.8284 ram_fetch=63.44 cpu=0.00 disk=0 promo=0 kv_used=181 kv_cap=131072 kv_gb=2.57
+DONE 59 123 568.6 970.9 stop 0 0 0 19643 22272
+PP 1 1 20 50.5 0
+T 13
+STAT tok_s=3253.3 ms_tok=0.31 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.8073 ram_fetch=74.00 cpu=0.00 disk=0 promo=0 kv_used=1 kv_cap=131072 kv_gb=2.57
+DONE 1 1 24.8 0.6 length 0 0 0 0 0
+PP 170 170 549 309.5 0
+T 200001
+T 200008
+T 371
+T 150409
+T 159306
+T 149991
+T 149882
+T 159234
+T 150130
+T 149899
+T 149876
+T 150406
+T 13
+T 149917
+T 151955
+T 150313
+T 152912
+T 196980
+T 371
+T 150894
+T 150406
+T 149884
+T 220
+T 147248
+T 69307
+T 39
+T 13
+T 1
+T 150397
+T 149876
+T 150406
+T 149884
+STAT tok_s=69.9 ms_tok=14.31 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.9445 ram_fetch=21.31 cpu=0.00 disk=0 promo=0 kv_used=202 kv_cap=131072 kv_gb=2.57
+T 220
+T 147248
+T 69307
+T 39
+T 13
+T 200010
+T 200001
+T 200004
+T 147248
+T 69307
+T 39
+T 200010
+T 200006
+STAT tok_s=67.8 ms_tok=14.75 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.8722 ram_fetch=45.31 cpu=0.00 disk=0 promo=0 kv_used=214 kv_cap=131072 kv_gb=2.57
+DONE 45 170 561.1 664.4 stop 0 0 0 15625 16896
+PP 1 1 19 51.3 0
+T 13
+STAT tok_s=3172.3 ms_tok=0.32 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.8125 ram_fetch=72.00 cpu=0.00 disk=0 promo=0 kv_used=1 kv_cap=131072 kv_gb=2.57
+DONE 1 1 27.3 0.7 length 0 0 0 0 0
+PP 4096 65043 3538 1157.8 0
+PP 8192 65043 7426 1103.2 0
+PP 12288 65043 11611 1058.3 0
+PP 16384 65043 16062 1020.0 0
+PP 20480 65043 20833 983.1 0
+PP 24576 65043 25883 949.5 0
+PP 28672 65043 31228 918.1 0
+PP 32768 65043 36834 889.6 0
+PP 36864 65043 42759 862.1 0
+PP 40960 65043 48953 836.7 0
+PP 45056 65043 55466 812.3 0
+PP 49152 65043 62247 789.6 0
+PP 53248 65043 69358 767.7 0
+PP 57344 65043 76739 747.3 0
+PP 61440 65043 84454 727.5 0
+PP 65043 65043 91617 709.9 0
+T 200001
+T 200008
+T 371
+T 150409
+T 159306
+T 149876
+T 165056
+T 171098
+T 150406
+T 149920
+T 149876
+T 150816
+T 13
+T 149904
+T 149951
+T 150294
+T 149921
+T 149881
+T 149876
+T 150311
+T 25
+T 196980
+T 40032
+T 118455
+T 171098
+T 150406
+T 25
+T 150037
+T 146119
+T 146013
+T 12
+T 96756
+STAT tok_s=51.1 ms_tok=19.57 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.8846 ram_fetch=44.31 cpu=0.00 disk=0 promo=0 kv_used=65075 kv_cap=131072 kv_gb=2.57
+T 105942
+T 1
+T 13
+T 151217
+T 149991
+T 159309
+T 149910
+T 152961
+T 149922
+T 149876
+T 150816
+T 13
+T 155156
+T 11
+T 149921
+T 6
+T 82
+T 149881
+T 149876
+T 155589
+T 25
+T 196980
+T 40032
+T 118455
+T 171098
+T 150406
+T 25
+T 150037
+T 146119
+T 146013
+T 12
+T 96756
+STAT tok_s=53.3 ms_tok=18.75 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.8893 ram_fetch=41.19 cpu=0.00 disk=0 promo=0 kv_used=65106 kv_cap=131072 kv_gb=2.57
+DONE 64 65043 91639.8 1226.4 length 0 0 0 21456 24192
+PP 1 1 24 42.0 0
+T 13
+STAT tok_s=3564.6 ms_tok=0.28 active=1 vram_used=1692 ram_used=1380 vram_gb=8.05 ram_gb=7.75 vram_hit=0.7630 ram_fetch=91.00 cpu=0.00 disk=0 promo=0 kv_used=1 kv_cap=131072 kv_gb=2.57
+DONE 1 1 29.2 0.6 length 0 0 0 0 0
+PP 4096 130589 3561 1150.3 0
+PP 8192 130589 7490 1093.8 0
+PP 12288 130589 11662 1053.7 0
+PP 16384 130589 16107 1017.2 0
+PP 20480 130589 20880 980.8 0
+PP 24576 130589 26031 944.1 0
+PP 28672 130589 31875 899.5 0
+PP 32768 130589 37530 873.1 0
+PP 36864 130589 43468 848.1 0
+PP 40960 130589 49687 824.4 0
+PP 45056 130589 56230 801.3 0
+PP 49152 130589 63017 780.0 0
+PP 53248 130589 70172 758.8 0
+PP 57344 130589 77696 738.1 0
+PP 61440 130589 85430 719.2 0
+PP 65536 130589 93491 701.0 0
+PP 69632 130589 101805 684.0 0

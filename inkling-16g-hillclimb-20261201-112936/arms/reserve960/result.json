@@ -1,0 +1,35 @@
+{
+  "name": "reserve960",
+  "valid": true,
+  "returncode": 0,
+  "peak_mib": 15968.296875,
+  "guard": {
+    "peak_mib": 15968.296875,
+    "limit_mib": 16384,
+    "guard_errors": [],
+    "returncode": 0
+  },
+  "startup_s": 5.730801609000082,
+  "power_before": [
+    "Online",
+    "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)"
+  ],
+  "power_after": [
+    "Online",
+    "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)"
+  ],
+  "timings": {
+    "3616": {
+      "decode": 69.27426062959944,
+      "prefill": 1134.7874021590314,
+      "ttft": 3.1878699040003085,
+      "n": 6
+    },
+    "15904": {
+      "decode": 65.41279305222974,
+      "prefill": 1021.5376274516805,
+      "ttft": 15.573477711500345,
+      "n": 2
+    }
+  }
+}

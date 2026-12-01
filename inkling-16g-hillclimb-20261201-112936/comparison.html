@@ -1,0 +1,24 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<title>Inkling tuning comparison</title><style>
+body{font:14px var(--font-sans);color:var(--foreground);margin:0}
+h3{font-size:16px;margin:5px 0} p{color:var(--muted);margin:0 0 12px}
+.row{display:grid;grid-template-columns:minmax(145px,5fr) minmax(66px,6fr) 51px;align-items:center;gap:9px;min-height:32px}
+.track{position:relative;height:16px;background:var(--secondary);border-radius:4px}
+.track:before{content:"";position:absolute;left:50%;height:100%;border-left:1px solid var(--border)}
+i{position:absolute;height:100%;border-radius:3px;min-width:1px}
+.positive{background:var(--chart-1)}.negative{background:var(--chart-4)}
+strong{text-align:right;font-variant-numeric:tabular-nums}
+</style><main><h3>Inkling 128K tuning screen</h3>
+<p>Throughput change versus the faster adjacent control for each metric</p>
+<div class="row"><span>5,120-token chunk · 3.6K decode</span><div class="track" aria-hidden="true"><i class="negative" style="left:47.290%;width:2.710%"></i></div><strong>-2.6%</strong></div>
+<div class="row"><span>5,120-token chunk · 3.6K prefill</span><div class="track" aria-hidden="true"><i class="negative" style="left:48.427%;width:1.573%"></i></div><strong>-1.5%</strong></div>
+<div class="row"><span>5,120-token chunk · 15.9K decode</span><div class="track" aria-hidden="true"><i class="negative" style="left:43.540%;width:6.460%"></i></div><strong>-6.2%</strong></div>
+<div class="row"><span>5,120-token chunk · 15.9K prefill</span><div class="track" aria-hidden="true"><i class="negative" style="left:47.773%;width:2.227%"></i></div><strong>-2.1%</strong></div>
+<div class="row"><span>960 MiB reserve · 3.6K decode</span><div class="track" aria-hidden="true"><i class="positive" style="left:50.000%;width:0.626%"></i></div><strong>+0.6%</strong></div>
+<div class="row"><span>960 MiB reserve · 3.6K prefill</span><div class="track" aria-hidden="true"><i class="negative" style="left:49.931%;width:0.069%"></i></div><strong>-0.1%</strong></div>
+<div class="row"><span>960 MiB reserve · 15.9K decode</span><div class="track" aria-hidden="true"><i class="positive" style="left:50.000%;width:1.244%"></i></div><strong>+1.2%</strong></div>
+<div class="row"><span>960 MiB reserve · 15.9K prefill</span><div class="track" aria-hidden="true"><i class="negative" style="left:49.903%;width:0.097%"></i></div><strong>-0.1%</strong></div>
+<div class="row"><span>Expert prefetch (8) · 3.6K decode</span><div class="track" aria-hidden="true"><i class="negative" style="left:1.000%;width:49.000%"></i></div><strong>-47.2%</strong></div>
+<div class="row"><span>Expert prefetch (8) · 3.6K prefill</span><div class="track" aria-hidden="true"><i class="negative" style="left:49.779%;width:0.221%"></i></div><strong>-0.2%</strong></div>
+<div class="row"><span>Expert prefetch (8) · 15.9K decode</span><div class="track" aria-hidden="true"><i class="negative" style="left:3.049%;width:46.951%"></i></div><strong>-45.2%</strong></div>
+<div class="row"><span>Expert prefetch (8) · 15.9K prefill</span><div class="track" aria-hidden="true"><i class="positive" style="left:50.000%;width:0.138%"></i></div><strong>+0.1%</strong></div></main></html>

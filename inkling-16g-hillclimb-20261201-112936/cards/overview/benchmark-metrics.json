@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "allocated_context_tokens": 131072,
+  "memory_guard_mib": 16384,
+  "drafting": "off",
+  "engine": "Maya v1.1.87",
+  "model": "Inkling 2 Mini Abliterated Aggressive UD-Q4_K_XL",
+  "kicker": "RX 9070 XT · Maya v1.1.87 · 128K allocated",
+  "title": "Inkling 128K tuning overview",
+  "description": "Inkling 2 Mini Abliterated Aggressive UD-Q4_K_XL with FP8 KV, one slot, and drafting off.",
+  "sections": [
+    {
+      "title": "Decode (output tok/s)",
+      "caption": "Median of uncached samples with a 131,072-token allocation.",
+      "columns": [
+        "Maya · deployed control / drafting off",
+        "Maya · 5,120-token chunk",
+        "Maya · 960 MiB reserve",
+        "Maya · Expert prefetch (8)"
+      ],
+      "rows": [
+        {
+          "label": "3,616 input tokens",
+          "values": [
+            69.0894825480489,
+            67.28694359356369,
+            69.27426062959944,
+            36.36990455476281
+          ],
+          "counts": [
+            6,
+            6,
+            6,
+            6
+          ]
+        }
+      ],
+      "digits": 2
+    },
+    {
+      "title": "Cold prefill (input tok/s)",
+      "caption": "Median of uncached samples with a 131,072-token allocation.",
+      "columns": [
+        "Maya · deployed control / drafting off",
+        "Maya · 5,120-token chunk",
+        "Maya · 960 MiB reserve",
+        "Maya · Expert prefetch (8)"
+      ],
+      "rows": [
+        {
+          "label": "3,616 input tokens",
+          "values": [
+            1144.0883078481024,
+            1126.7573513020213,
+            1134.7874021590314,
+            1134.7161741133737
+          ],
+          "counts": [
+            6,
+            6,
+            6,
+            6
+          ]
+        }
+      ],
+      "digits": 2
+    },
+    {
+      "title": "Client TTFT (s)",
+      "caption": "Median of uncached samples with a 131,072-token allocation.",
+      "columns": [
+        "Maya · deployed control / drafting off",
+        "Maya · 5,120-token chunk",
+        "Maya · 960 MiB reserve",
+        "Maya · Expert prefetch (8)"
+      ],
+      "rows": [
+        {
+          "label": "3,616 input tokens",
+          "values": [
+            3.1619277005002004,
+            3.2106335099997523,
+            3.1878699040003085,
+            3.1880199094998716
+          ],
+          "counts": [
+            6,
+            6,
+            6,
+            6
+          ]
+        }
+      ],
+      "digits": 2
+    },
+    {
+      "title": "Whole-board GPU memory and startup",
+      "caption": "HIP stop threshold of 16,384 MiB.",
+      "columns": [
+        "Maya · deployed control / drafting off",
+        "Maya · 5,120-token chunk",
+        "Maya · 960 MiB reserve",
+        "Maya · Expert prefetch (8)"
+      ],
+      "rows": [
+        {
+          "label": "Peak board memory (MiB)",
+          "values": [
+            15777.7890625,
+            15902.80859375,
+            15968.296875,
+            15780.30078125
+          ]
+        },
+        {
+          "label": "Time to engine readiness (s)",
+          "values": [
+            11.418485305000104,
+            5.648854507999204,
+            5.730801609000082,
+            4.973003936000168
+          ]
+        }
+      ],
+      "digits": 2
+    }
+  ],
+  "details": [
+    [
+      "Outcome",
+      "No candidate passed screening. The deployed control remains the best verified setting. See the bracket cards for adjacent controls."
+    ]
+  ],
+  "sources": [
+    "../../ledger.jsonl",
+    "../../PLAN.md"
+  ]
+}

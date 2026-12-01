@@ -1,0 +1,108 @@
+{
+  "selection": {
+    "room": 1152,
+    "chunk": 4096,
+    "env": {
+      "IK2_STAGE": "32"
+    }
+  },
+  "deployed": true,
+  "launch": {
+    "argv": [
+      "/engine/maya-ik2",
+      "--model",
+      "/weights/Inkling-2-Mini-Abliterated-Aggressive-UD-Q4_K_XL.gguf",
+      "--serve",
+      "--ctx",
+      "131072",
+      "--chunk",
+      "4096",
+      "--eos",
+      "200006",
+      "--drafting",
+      "off"
+    ],
+    "env": {
+      "IK2_KV": "fp8",
+      "IK2_WARM": "/study/decode-profile.bin",
+      "IK2_ROOM_MB": "1152",
+      "IK2_LT_STORE": "/study/lt-picks.txt",
+      "IK2_STAGE": "32"
+    }
+  },
+  "pins": {
+    "engine_sha256": "343fcf81110c6beb187ca82fcb4baa953d678d9518dfc83b6b82595b972c66b2",
+    "image": "sha256:c69f0a392000f8f9fc1897db39fcb6f684c0230d38fc847eb8a1155fcba28b02",
+    "model": "Inkling 2 Mini Abliterated Aggressive UD-Q4_K_XL",
+    "audited_model_sha256": "b1abdb9971af1929a3c9a71134ed66410a176002ceb799aa706d45ca84c6eaaf"
+  },
+  "qualification": {
+    "arithmetic": {
+      "passed": true,
+      "answer": "42",
+      "expected": "42",
+      "input": 27,
+      "prefill": 133.399209486166,
+      "ttft": 0.20287534899944148,
+      "output": 29,
+      "finish": "stop"
+    },
+    "held-reason": {
+      "passed": true,
+      "answer": "336",
+      "expected": "336",
+      "input": 50,
+      "prefill": 203.9151712887439,
+      "ttft": 0.2457038719985576,
+      "output": 63,
+      "finish": "stop"
+    },
+    "held-tool": {
+      "passed": true,
+      "answer": {
+        "name": "lookup_station",
+        "args": {
+          "station": "Cedar"
+        }
+      },
+      "expected": {
+        "name": "lookup_station",
+        "args": {
+          "station": "Cedar"
+        }
+      },
+      "input": 123,
+      "prefill": 216.3207879001055,
+      "ttft": 0.5690857419995154,
+      "output": 59,
+      "finish": "stop"
+    },
+    "held-tool-result": {
+      "passed": true,
+      "answer": "ZY79H",
+      "expected": "ZY79H",
+      "input": 170,
+      "prefill": 302.9762965603279,
+      "ttft": 0.5616080409999995,
+      "output": 45,
+      "finish": "stop"
+    },
+    "retrieve-half": {
+      "passed": false,
+      "answer": "",
+      "expected": "ZEBRA-616759",
+      "input": 65043,
+      "prefill": 709.768026556147,
+      "ttft": 91.65805882899986,
+      "output": 64,
+      "finish": "length"
+    },
+    "retrieve-near-full": {
+      "input": 130589,
+      "passed": false,
+      "prefill": null,
+      "finish": "interrupted"
+    }
+  },
+  "outcome": "No candidate passed screening. The deployed control remains the best verified setting."
+}

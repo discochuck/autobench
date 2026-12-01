@@ -1,0 +1,10 @@
+{
+  "retrieve-half": {
+    "answer": "ZEBRA-616759",
+    "input": 65043
+  },
+  "retrieve-near-full": {
+    "answer": "ZEBRA-462971",
+    "input": 130589
+  }
+}

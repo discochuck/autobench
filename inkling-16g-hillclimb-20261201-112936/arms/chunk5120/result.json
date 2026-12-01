@@ -1,0 +1,35 @@
+{
+  "name": "chunk5120",
+  "valid": true,
+  "returncode": 0,
+  "peak_mib": 15902.80859375,
+  "guard": {
+    "peak_mib": 15902.80859375,
+    "limit_mib": 16384,
+    "guard_errors": [],
+    "returncode": 0
+  },
+  "startup_s": 5.648854507999204,
+  "power_before": [
+    "Online",
+    "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)"
+  ],
+  "power_after": [
+    "Online",
+    "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)"
+  ],
+  "timings": {
+    "3616": {
+      "decode": 67.28694359356369,
+      "prefill": 1126.7573513020213,
+      "ttft": 3.2106335099997523,
+      "n": 6
+    },
+    "15904": {
+      "decode": 60.76521355359306,
+      "prefill": 1005.5920508749118,
+      "ttft": 15.823007176499686,
+      "n": 2
+    }
+  }
+}

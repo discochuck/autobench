@@ -1,0 +1,165 @@
+{
+  "schema_version": 1,
+  "allocated_context_tokens": 131072,
+  "memory_guard_mib": 16384,
+  "drafting": "off",
+  "engine": "Maya v1.1.87",
+  "model": "Inkling 2 Mini Abliterated Aggressive UD-Q4_K_XL",
+  "kicker": "RX 9070 XT · Maya v1.1.87 · 128K allocated",
+  "title": "Expert prefetch (8)",
+  "description": "Inkling 2 Mini Abliterated Aggressive UD-Q4_K_XL with FP8 KV, one slot, and drafting off.",
+  "sections": [
+    {
+      "title": "Decode (output tok/s)",
+      "caption": "Median of uncached samples with a 131,072-token allocation.",
+      "columns": [
+        "Leading control · reserve960-control",
+        "Maya · Expert prefetch (8)",
+        "Trailing control · prefetch8"
+      ],
+      "rows": [
+        {
+          "label": "3,616 input tokens",
+          "values": [
+            68.85880482664513,
+            36.36990455476281,
+            68.65231141052304
+          ],
+          "counts": [
+            6,
+            6,
+            6
+          ]
+        },
+        {
+          "label": "15,904 input tokens",
+          "values": [
+            64.63841158461187,
+            35.41634739724027,
+            64.25258840462672
+          ],
+          "counts": [
+            2,
+            2,
+            2
+          ]
+        }
+      ],
+      "digits": 2
+    },
+    {
+      "title": "Cold prefill (input tok/s)",
+      "caption": "Median of uncached samples with a 131,072-token allocation.",
+      "columns": [
+        "Leading control · reserve960-control",
+        "Maya · Expert prefetch (8)",
+        "Trailing control · prefetch8"
+      ],
+      "rows": [
+        {
+          "label": "3,616 input tokens",
+          "values": [
+            1135.0729988079936,
+            1134.7161741133737,
+            1137.1436232101971
+          ],
+          "counts": [
+            6,
+            6,
+            6
+          ]
+        },
+        {
+          "label": "15,904 input tokens",
+          "values": [
+            1021.3849861653416,
+            1022.8948052275764,
+            1021.5316823648036
+          ],
+          "counts": [
+            2,
+            2,
+            2
+          ]
+        }
+      ],
+      "digits": 2
+    },
+    {
+      "title": "Client TTFT (s)",
+      "caption": "Median of uncached samples with a 131,072-token allocation.",
+      "columns": [
+        "Leading control · reserve960-control",
+        "Maya · Expert prefetch (8)",
+        "Trailing control · prefetch8"
+      ],
+      "rows": [
+        {
+          "label": "3,616 input tokens",
+          "values": [
+            3.1869897329993364,
+            3.1880199094998716,
+            3.1812394879998465
+          ],
+          "counts": [
+            6,
+            6,
+            6
+          ]
+        },
+        {
+          "label": "15,904 input tokens",
+          "values": [
+            15.576041403500312,
+            15.552909656000338,
+            15.573583215499639
+          ],
+          "counts": [
+            2,
+            2,
+            2
+          ]
+        }
+      ],
+      "digits": 2
+    },
+    {
+      "title": "Whole-board GPU memory and startup",
+      "caption": "HIP stop threshold of 16,384 MiB.",
+      "columns": [
+        "Leading control · reserve960-control",
+        "Maya · Expert prefetch (8)",
+        "Trailing control · prefetch8"
+      ],
+      "rows": [
+        {
+          "label": "Peak board memory (MiB)",
+          "values": [
+            15778.8046875,
+            15780.30078125,
+            15778.8046875
+          ]
+        },
+        {
+          "label": "Time to engine readiness (s)",
+          "values": [
+            4.91193589500017,
+            4.973003936000168,
+            4.570303653000337
+          ]
+        }
+      ],
+      "digits": 2
+    }
+  ],
+  "details": [
+    [
+      "Outcome",
+      "Rejected. First bracket had best throughput +0.1% (15904/prefill), worst measured change -47.2% (3616/decode), greedy tokens matched, GPU headroom 604 MiB."
+    ]
+  ],
+  "sources": [
+    "../../ledger.jsonl",
+    "../../PLAN.md"
+  ]
+}

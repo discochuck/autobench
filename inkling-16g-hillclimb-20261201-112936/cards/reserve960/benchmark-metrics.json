@@ -1,0 +1,165 @@
+{
+  "schema_version": 1,
+  "allocated_context_tokens": 131072,
+  "memory_guard_mib": 16384,
+  "drafting": "off",
+  "engine": "Maya v1.1.87",
+  "model": "Inkling 2 Mini Abliterated Aggressive UD-Q4_K_XL",
+  "kicker": "RX 9070 XT · Maya v1.1.87 · 128K allocated",
+  "title": "960 MiB reserve",
+  "description": "Inkling 2 Mini Abliterated Aggressive UD-Q4_K_XL with FP8 KV, one slot, and drafting off.",
+  "sections": [
+    {
+      "title": "Decode (output tok/s)",
+      "caption": "Median of uncached samples with a 131,072-token allocation.",
+      "columns": [
+        "Leading control · chunk5120-control",
+        "Maya · 960 MiB reserve",
+        "Trailing control · reserve960"
+      ],
+      "rows": [
+        {
+          "label": "3,616 input tokens",
+          "values": [
+            68.77109977584783,
+            69.27426062959944,
+            68.85880482664513
+          ],
+          "counts": [
+            6,
+            6,
+            6
+          ]
+        },
+        {
+          "label": "15,904 input tokens",
+          "values": [
+            64.38237470429391,
+            65.41279305222974,
+            64.63841158461187
+          ],
+          "counts": [
+            2,
+            2,
+            2
+          ]
+        }
+      ],
+      "digits": 2
+    },
+    {
+      "title": "Cold prefill (input tok/s)",
+      "caption": "Median of uncached samples with a 131,072-token allocation.",
+      "columns": [
+        "Leading control · chunk5120-control",
+        "Maya · 960 MiB reserve",
+        "Trailing control · reserve960"
+      ],
+      "rows": [
+        {
+          "label": "3,616 input tokens",
+          "values": [
+            1135.536140969196,
+            1134.7874021590314,
+            1135.0729988079936
+          ],
+          "counts": [
+            6,
+            6,
+            6
+          ]
+        },
+        {
+          "label": "15,904 input tokens",
+          "values": [
+            1022.4879839595235,
+            1021.5376274516805,
+            1021.3849861653416
+          ],
+          "counts": [
+            2,
+            2,
+            2
+          ]
+        }
+      ],
+      "digits": 2
+    },
+    {
+      "title": "Client TTFT (s)",
+      "caption": "Median of uncached samples with a 131,072-token allocation.",
+      "columns": [
+        "Leading control · chunk5120-control",
+        "Maya · 960 MiB reserve",
+        "Trailing control · reserve960"
+      ],
+      "rows": [
+        {
+          "label": "3,616 input tokens",
+          "values": [
+            3.1857592669998667,
+            3.1878699040003085,
+            3.1869897329993364
+          ],
+          "counts": [
+            6,
+            6,
+            6
+          ]
+        },
+        {
+          "label": "15,904 input tokens",
+          "values": [
+            15.559090957499848,
+            15.573477711500345,
+            15.576041403500312
+          ],
+          "counts": [
+            2,
+            2,
+            2
+          ]
+        }
+      ],
+      "digits": 2
+    },
+    {
+      "title": "Whole-board GPU memory and startup",
+      "caption": "HIP stop threshold of 16,384 MiB.",
+      "columns": [
+        "Leading control · chunk5120-control",
+        "Maya · 960 MiB reserve",
+        "Trailing control · reserve960"
+      ],
+      "rows": [
+        {
+          "label": "Peak board memory (MiB)",
+          "values": [
+            15778.30078125,
+            15968.296875,
+            15778.8046875
+          ]
+        },
+        {
+          "label": "Time to engine readiness (s)",
+          "values": [
+            5.983117126000252,
+            5.730801609000082,
+            4.91193589500017
+          ]
+        }
+      ],
+      "digits": 2
+    }
+  ],
+  "details": [
+    [
+      "Outcome",
+      "Rejected. First bracket had best throughput +1.2% (15904/decode), worst measured change -0.1% (15904/prefill), greedy tokens matched, GPU headroom 416 MiB."
+    ]
+  ],
+  "sources": [
+    "../../ledger.jsonl",
+    "../../PLAN.md"
+  ]
+}

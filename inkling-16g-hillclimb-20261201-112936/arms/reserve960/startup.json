@@ -1,0 +1,1 @@
+{"ready_s": 5.730801609000082, "engine": {"engine": "ik2", "engine_kind": "ik2", "model": "Inkling-2", "kv": "fp8", "ctx": "131072", "gpus": "1", "dspark": "0", "lookup": "0", "drafting": "off", "experts": "3072", "parallel": "1", "watchdog_s": "600", "path": "offload", "starts": "1", "think": "1", "lane": "0"}}

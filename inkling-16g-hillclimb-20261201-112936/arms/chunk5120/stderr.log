@@ -1,0 +1,2 @@
+maya-ik2: one-token attention 36 blocks a K/V head, FP8 dequant s8, RDNA kernel 0
+ds4 gemm: the measured hipBLASLt picks are not kept - /study/lt-picks.txt does not open for writing (errno 13: Permission denied), so each start measures the prompt's shapes again; IK2_LT_STORE=<a writable file> keeps them elsewhere

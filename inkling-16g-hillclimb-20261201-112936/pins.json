@@ -1,0 +1,6 @@
+{
+  "engine_sha256": "343fcf81110c6beb187ca82fcb4baa953d678d9518dfc83b6b82595b972c66b2",
+  "image": "sha256:c69f0a392000f8f9fc1897db39fcb6f684c0230d38fc847eb8a1155fcba28b02",
+  "model": "Inkling 2 Mini Abliterated Aggressive UD-Q4_K_XL",
+  "audited_model_sha256": "b1abdb9971af1929a3c9a71134ed66410a176002ceb799aa706d45ca84c6eaaf"
+}

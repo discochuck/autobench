@@ -1,0 +1,28 @@
+{
+  "target": 65000,
+  "expected": "ZEBRA-616759",
+  "answer": "ZEBRA-616759",
+  "usage": {
+    "prompt_tokens": 64993,
+    "completion_tokens": 8,
+    "total_tokens": 65001,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "timings": {
+    "cache_n": 0,
+    "prompt_n": 64993,
+    "prompt_ms": 94599.3,
+    "prompt_per_token_ms": 1.456,
+    "prompt_per_second": 687.0,
+    "predicted_n": 8,
+    "predicted_ms": 200.4,
+    "predicted_per_token_ms": 25.05,
+    "predicted_per_second": 39.9,
+    "draft_n": 0,
+    "draft_n_accepted": 0
+  },
+  "ttft_seconds": 113.72341034799956,
+  "elapsed_seconds": 113.74267074899944
+}

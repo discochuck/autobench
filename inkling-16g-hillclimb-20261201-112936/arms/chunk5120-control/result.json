@@ -1,0 +1,35 @@
+{
+  "name": "chunk5120-control",
+  "valid": true,
+  "returncode": 0,
+  "peak_mib": 15778.30078125,
+  "guard": {
+    "peak_mib": 15778.30078125,
+    "limit_mib": 16384,
+    "guard_errors": [],
+    "returncode": 0
+  },
+  "startup_s": 5.983117126000252,
+  "power_before": [
+    "Online",
+    "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)"
+  ],
+  "power_after": [
+    "Online",
+    "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)"
+  ],
+  "timings": {
+    "3616": {
+      "decode": 68.77109977584783,
+      "prefill": 1135.536140969196,
+      "ttft": 3.1857592669998667,
+      "n": 6
+    },
+    "15904": {
+      "decode": 64.38237470429391,
+      "prefill": 1022.4879839595235,
+      "ttft": 15.559090957499848,
+      "n": 2
+    }
+  }
+}
