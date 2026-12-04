@@ -1,0 +1,1229 @@
+"""Discover local upstreams, watch releases, and dispatch pinned Labflow jobs."""
+
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+from urllib.error import HTTPError
+from urllib.parse import quote, urlencode
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from benchmark_card import save_card, worker_metrics
+
+URL = re.compile(r'(?:https?://|git@)(github\.com|huggingface\.co)[:/]([\w.-]+)/([\w.-]+)')
+SHA = re.compile(r'[a-f0-9]{40}')
+SKIP = {'.git', '.autobench', 'node_modules', '.venv', '__pycache__', 'build', 'blobs'}
+TEXT = {'.md', '.json', '.toml', '.sh', '.yaml', '.yml', '.txt', '.log'}
+NON_REPO_OWNERS = {
+    'api', 'settings', 'topics', 'orgs', 'users', 'spaces', 'datasets', 'docs',
+    'collections', 'login', 'join', 'features', 'marketplace', 'pricing', 'about', 'blog',
+}
+HF = 'https://huggingface.co/api'
+GH = 'https://api.github.com'
+
+
+class SafeRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, response, code, message, headers, url):
+        redirected = super().redirect_request(request, response, code, message, headers, url)
+        if redirected and redirected.host != request.host:
+            redirected.remove_header('Authorization')
+        return redirected
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def write(path, value):
+    temp = path.with_suffix(path.suffix + '.tmp')
+    temp.write_text(json.dumps(value, indent=2) + '\n')
+    temp.replace(path)
+
+
+def _resolve_argv(argv, base_dir):
+    resolved = []
+    for token in argv:
+        if (isinstance(token, str) and '/' in token
+                and not token.startswith('/') and not token.startswith('~')):
+            candidate = (base_dir / token).resolve()
+            if candidate.exists():
+                resolved.append(str(candidate))
+                continue
+        resolved.append(token)
+    return resolved
+
+
+def load_config(path):
+    """Load sources.toml, expanding [defaults.<template>] and relative adapter paths."""
+    path = Path(path).expanduser().resolve()
+    config = tomllib.loads(path.read_text())
+    defaults = config.get('defaults', {})
+    base_dir = path.parent
+    expanded = []
+    for raw in config.get('profiles', []):
+        profile = {}
+        if template := raw.get('template'):
+            if template not in defaults:
+                raise ValueError(f'Unknown profile template {template!r}')
+            profile.update(defaults[template])
+        profile.update({k: v for k, v in raw.items() if k != 'template'})
+        if 'source' not in profile and profile.get('watch'):
+            profile['source'] = re.escape(profile['watch'])
+        for field in ('prepare', 'command'):
+            if isinstance(profile.get(field), list):
+                profile[field] = _resolve_argv(profile[field], base_dir)
+        expanded.append(profile)
+    config['profiles'] = expanded
+    return config
+
+
+def validate_config(config):
+    """Return a list of schema/path errors across configured profiles."""
+    errors = []
+    for index, profile in enumerate(config.get('profiles', []), 1):
+        label = profile.get('watch') or profile.get('source') or f'profile #{index}'
+        src = profile.get('source')
+        if not src:
+            errors.append(f'{label}: missing source/watch')
+        else:
+            try:
+                re.compile(src)
+            except re.error as err:
+                errors.append(f'{label}: invalid source regex ({err})')
+        if not profile.get('command'):
+            continue
+        baseline = profile.get('baseline')
+        if not isinstance(baseline, dict) or not SHA.fullmatch(str(baseline.get('revision', ''))):
+            errors.append(f'{label}: runnable profile requires 40-char baseline.revision')
+        for field in ('prepare', 'command'):
+            argv = profile.get(field)
+            if not argv:
+                continue
+            if not isinstance(argv, list):
+                errors.append(f'{label}: {field} must be a list')
+                continue
+            for token in argv:
+                if isinstance(token, str) and (token.startswith('/') or token.endswith(('.py', '.sh'))):
+                    if not Path(token).exists():
+                        errors.append(f'{label}: {field} path missing: {token}')
+        if any('gguf-model.py' in str(t) for t in profile.get('command', [])):
+            if not (profile.get('image') or (isinstance(baseline, dict) and baseline.get('image'))):
+                errors.append(f'{label}: gguf-model profile requires image or baseline.image')
+            if 'gpu_layers' not in profile:
+                errors.append(f'{label}: gguf-model profile requires gpu_layers')
+        if profile.get('model_file') and not int(profile.get('max_model_bytes', 0)) > 0:
+            errors.append(f'{label}: model_file requires positive max_model_bytes')
+        if fixture := profile.get('fixture'):
+            if not Path(fixture).expanduser().exists():
+                errors.append(f'{label}: fixture missing: {fixture}')
+    return errors
+
+
+def discover(config):
+    sources = {}
+    used_paths = set()
+    unresolved = []
+
+    def add(host, repo, evidence, **details):
+        repo = repo.removesuffix('.git')
+        parts = repo.split('/')
+        if (not re.fullmatch(r'[\w.-]+/[\w.-]+', repo)
+                or any(part in {'.', '..'} for part in parts)
+                or parts[0].casefold() in NON_REPO_OWNERS):
+            return
+        key = host + '/' + repo
+        if host == 'github.com':
+            key = key.lower()
+        row = sources.setdefault(key, {'host': host, 'repo': repo, 'evidence': []})
+        item = {'path': str(evidence), **details}
+        if item not in row['evidence']:
+            row['evidence'].append(item)
+
+    scan_documents = bool(config.get('scan_documents', False))
+    for root in config.get('roots', []):
+        for directory, dirs, files in os.walk(Path(root).expanduser()):
+            path = Path(directory)
+            if '.git' in dirs or '.git' in files:
+                remotes = subprocess.run(
+                    ['git', '-C', directory, 'config', '--get-regexp', r'^remote\..*\.url$'],
+                    capture_output=True, text=True, check=False,
+                )
+                head = subprocess.run(
+                    ['git', '-C', directory, 'rev-parse', 'HEAD'],
+                    capture_output=True, text=True, check=False,
+                )
+                revision = head.stdout.strip()
+                for host, owner, repo in URL.findall(remotes.stdout):
+                    add(host, f'{owner}/{repo}', path, revision=revision or None)
+            dirs[:] = sorted(d for d in dirs if d not in SKIP)
+            for name in sorted(files):
+                file = path / name
+                if file.suffix.lower() in {'.gguf', '.safetensors'}:
+                    unresolved.append(str(file))
+                is_inventory = name == 'inventory.json'
+                if not is_inventory and (
+                    not scan_documents or (file.suffix.lower() not in TEXT and name != 'Dockerfile')
+                ):
+                    continue
+                if file.is_symlink():
+                    continue
+                try:
+                    if file.stat().st_size > 2_000_000:
+                        continue
+                    content = file.read_text(errors='replace')
+                except OSError:
+                    continue
+                if scan_documents:
+                    for host, owner, repo in set(URL.findall(content)):
+                        add(host, f'{owner}/{repo}', file)
+                if is_inventory:
+                    try:
+                        data = json.loads(content)
+                    except ValueError:
+                        continue
+                    for model in data.get('models', []) if isinstance(data, dict) else []:
+                        if not isinstance(model, dict):
+                            continue
+                        pin = model.get('source') or {}
+                        if isinstance(pin, dict) and pin.get('repo'):
+                            add('huggingface.co', pin['repo'], file,
+                                artifact=model.get('path'), pin=pin)
+                            used_paths.add(model.get('path'))
+
+    cache = Path(os.environ.get('HF_HUB_CACHE') or config['hf_cache']).expanduser()
+    for cached in sorted(cache.glob('models--*--*')):
+        _, owner, repo = cached.name.split('--', 2)
+        for revision in sorted((cached / 'snapshots').glob('*')):
+            if SHA.fullmatch(revision.name) and any(
+                file.is_file() for file in revision.rglob('*')
+            ):
+                add('huggingface.co', f'{owner}/{repo}', cached, revision=revision.name)
+
+    return {'sources': dict(sorted(sources.items())),
+            'unresolved_artifacts': sorted(set(unresolved) - used_paths)}
+
+
+def api(url, *, pages=False):
+    host = url.split('/')[2]
+    token = os.environ.get('GH_TOKEN') if host == 'api.github.com' else os.environ.get('HF_TOKEN')
+    headers = {'User-Agent': 'autobench/1', 'Accept': 'application/json'}
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
+    rows = []
+    while url:
+        with urlopen(Request(url, headers=headers), timeout=20) as response:
+            data = json.load(response)
+            if not pages:
+                return data
+            rows.extend(data)
+            link = re.search(r'<([^>]+)>;\s*rel="next"', response.headers.get('Link', ''))
+            url = link.group(1) if link else None
+            if url and not url.startswith(f'https://{host}/'):
+                raise ValueError('Unexpected pagination host')
+    return rows
+
+
+def candidates(source, known=None):
+    repo = quote(source['repo'], safe='/')
+    if source['host'] == 'github.com':
+        if source.get('channel') == 'git_branch':
+            branch = source['branch']
+            ref = 'refs/heads/' + branch
+            line = subprocess.check_output(
+                ['git', 'ls-remote', '--exit-code', f'https://github.com/{repo}.git', ref],
+                text=True, timeout=20,
+            )
+            revision, found = line.strip().split()
+            if found != ref or not SHA.fullmatch(revision):
+                raise ValueError(f'Unexpected ref for {repo}/{branch}')
+            yield {'revision': revision, 'label': f'{branch}-{revision[:12]}',
+                   'url': f'https://github.com/{repo}/tree/{revision}'}
+            return
+        if source.get('channel') == 'stable_git_tag':
+            lines = subprocess.check_output(
+                ['git', 'ls-remote', '--tags', '--sort=-version:refname',
+                 f'https://github.com/{repo}.git'], text=True, timeout=20,
+            )
+            refs = {name: revision for revision, name in map(str.split, lines.splitlines())}
+            pattern = source.get('tag_pattern', r'v?\d+\.\d+\.\d+')
+            for name, revision in refs.items():
+                if re.fullmatch('refs/tags/' + pattern, name):
+                    tag = name.removeprefix('refs/tags/')
+                    commit = refs.get(name + '^{}', revision)
+                    yield {'revision': commit, 'label': tag,
+                           'url': f'https://github.com/{repo}/releases/tag/{tag}'}
+                    break
+            return
+        releases = api(f'{GH}/repos/{repo}/releases?per_page=5')
+        if source.get('channel') == 'tags' or not releases:
+            for tag in api(f'{GH}/repos/{repo}/tags?per_page=30'):
+                revision = tag['commit']['sha']
+                yield {'revision': revision, 'label': tag['name'],
+                       'url': f'https://github.com/{repo}/tree/{revision}'}
+            return
+        known = known or {}
+        stable = (release for release in releases if not release['draft'] and not release['prerelease'])
+        for index, release in enumerate(stable):
+            tag = quote(release['tag_name'], safe='')
+            release_key = f'{release["id"]}:{release.get("updated_at")}'
+            commit = known.get(release_key) if index or release.get('immutable') else None
+            if not commit:
+                commit = api(f'{GH}/repos/{repo}/commits/{tag}')['sha']
+            yield {'revision': commit, 'label': release['tag_name'],
+                   'url': release['html_url'], 'published': release['published_at'],
+                   'release_key': release_key}
+    else:
+        branch = source.get('branch')
+        endpoint = f'{HF}/models/{repo}'
+        if branch:
+            endpoint += f'/revision/{quote(branch, safe="")}'
+        model = api(endpoint + '?blobs=true')
+        files = []
+        artifact_files = set(source.get('artifact_files', []))
+        for item in model['siblings']:
+            name = item['rfilename']
+            wanted = name.lower().endswith(('.gguf', '.safetensors', '.model', '.tiktoken'))
+            wanted |= Path(name).name in {'config.json', 'generation_config.json', 'tokenizer.json',
+                                         'tokenizer_config.json', 'special_tokens_map.json',
+                                         'model.safetensors.index.json', 'chat_template.jinja'}
+            included = name in artifact_files if artifact_files else wanted
+            if included:
+                files.append({'name': name, 'size': item.get('size'),
+                              'hash': (item.get('lfs') or {}).get('sha256') or item.get('blobId')})
+        weights = any(
+            item['name'].lower().endswith(('.gguf', '.safetensors'))
+            and Path(item['name']).name != 'cal_trace.safetensors' for item in files
+        )
+        complete = artifact_files <= {item['name'] for item in files} if artifact_files else weights
+        if complete:
+            yield {'revision': model['sha'], 'label': model['sha'][:12],
+                   'url': f'https://huggingface.co/{repo}/tree/{model["sha"]}',
+                   'files': sorted(files, key=lambda row: row['name'])}
+
+
+def open_db(path):
+    db = sqlite3.connect(path)
+    db.execute('PRAGMA journal_mode=WAL')
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS releases (
+            source TEXT, identity TEXT, payload TEXT, PRIMARY KEY(source, identity)
+        );
+        CREATE TABLE IF NOT EXISTS jobs (
+            id TEXT PRIMARY KEY, payload TEXT, state TEXT, updated REAL
+        );
+        CREATE TABLE IF NOT EXISTS polls (
+            source TEXT PRIMARY KEY, updated REAL, retry_after REAL, error TEXT
+        );
+        CREATE TABLE IF NOT EXISTS publishers (
+            source TEXT PRIMARY KEY
+        );
+    """)
+    return db
+
+
+def observe(db, key, releases, config):
+    with db:
+        first = not db.execute('SELECT 1 FROM releases WHERE source = ?', (key,)).fetchone()
+        for index, release in enumerate(releases):
+            if 'files' in release and all(item['hash'] for item in release['files']):
+                identity = digest(release['files'])
+            else:
+                identity = digest([release['revision'], release['label']])
+            db.execute('INSERT OR IGNORE INTO releases VALUES (?, ?, ?)',
+                       (key, identity, json.dumps(release)))
+            if index > 0 and (first or db.execute('SELECT changes()').fetchone()[0] == 0):
+                continue
+            for profile in config.get('profiles', []):
+                if not profile.get('command') or not re.fullmatch(profile['source'], key):
+                    continue
+                baseline = profile['baseline']
+                if release['revision'] == baseline['revision']:
+                    continue
+                if profile.get('model_file') and baseline.get('sha256'):
+                    weights = [item for item in release.get('files', [])
+                               if re.fullmatch(profile['model_file'], item['name'])]
+                    if len(weights) == 1 and weights[0]['hash'] == baseline['sha256']:
+                        continue
+                if not SHA.fullmatch(release['revision']):
+                    raise ValueError(f'Unpinned candidate for {key}')
+                job = {'source': key, 'release': release, 'profile': profile}
+                job_id = digest([key, identity, profile])
+                db.execute('INSERT OR IGNORE INTO jobs VALUES (?, ?, ?, ?)',
+                           (job_id, json.dumps(job), 'queued', time.time()))
+                inserted = db.execute('SELECT changes()').fetchone()[0] > 0
+                if inserted and profile.get('latest_only', config.get('latest_only', False)):
+                    for old_id, old_payload in db.execute(
+                        "SELECT id, payload FROM jobs WHERE state IN ('queued', 'deferred') AND id != ?",
+                        (job_id,),
+                    ).fetchall():
+                        old_job = json.loads(old_payload)
+                        if (old_job.get('source') == key
+                                and old_job.get('profile', {}).get('command') == profile.get('command')):
+                            db.execute("UPDATE jobs SET state='cancelled', updated=? WHERE id=?",
+                                       (time.time(), old_id))
+
+
+def poll(db, config, inventory):
+    poll_pending = config.get('poll_pending', True)
+    poll_unprofiled = config.get('poll_unprofiled', True)
+    profiles = config.get('profiles', [])
+    active_profiles = [p for p in profiles if poll_pending or p.get('command')]
+    sources = {
+        key: source for key, source in inventory['sources'].items()
+        if (poll_unprofiled and any(item.get('revision') or item.get('pin') for item in source['evidence']))
+        or any(re.fullmatch(profile['source'], key) for profile in active_profiles)
+    }
+    for profile in active_profiles:
+        key = profile.get('watch')
+        if key is None:
+            continue
+        host, repo = key.split('/', 1)
+        if host not in {'github.com', 'huggingface.co'}:
+            continue
+        # Preserve provenance on case-only redirects from an older inventory.
+        original = next((name for name in sources if name.casefold() == key.casefold()), key)
+        source = sources.pop(original, {})
+        sources[key] = {**source, 'host': host, 'repo': repo}
+        if branch := profile.get('branch'):
+            sources[key]['branch'] = branch
+        if pattern := profile.get('tag_pattern'):
+            sources[key]['tag_pattern'] = pattern
+        if files := profile.get('artifact_files'):
+            sources[key]['artifact_files'] = files
+    errors = {}
+    throttled_hosts = set()
+    throttle_lock = threading.Lock()
+    pub_watch = config.get('publisher_watch', False)
+    if pub_watch:
+        if isinstance(pub_watch, list):
+            owners = set()
+            for entry in pub_watch:
+                if '/' in entry:
+                    host, owner = entry.split('/', 1)
+                    if host in {'github.com', 'huggingface.co'} and owner:
+                        owners.add((host, owner.strip('/')))
+        else:
+            owners = {(row['host'], row['repo'].split('/')[0]) for row in sources.values()
+                      if any('pin' in item or 'revision' in item for item in row.get('evidence', [])) or 'evidence' not in row}
+        for host, owner in sorted(owners):
+            if host in throttled_hosts:
+                continue
+            publisher_key = f'{host}/{owner}/*'
+            receipt = db.execute('SELECT updated FROM polls WHERE source = ?', (publisher_key,)).fetchone()
+            if receipt and receipt[0] > time.time() - 86400:
+                continue
+            key = f'{host}/{owner}/*'
+            try:
+                if host == 'huggingface.co':
+                    query = urlencode({'author': owner, 'sort': 'lastModified',
+                                       'direction': -1, 'limit': 100})
+                    repos = api(f'{HF}/models?{query}')
+                    names = [row['id'] for row in repos
+                             if row['id'].split('/')[0].casefold() == owner.casefold()]
+                else:
+                    repos = api(f'{GH}/users/{quote(owner)}/repos?per_page=100', pages=True)
+                    names = [row['full_name'] for row in repos if not row['fork']]
+                names = [name for name in names
+                         if name.split('/')[0].casefold() == owner.casefold()]
+                with db:
+                    db.executemany('INSERT OR IGNORE INTO publishers VALUES (?)',
+                                   [(f'{host}/{name}',) for name in names])
+            except (OSError, ValueError, KeyError) as error:
+                errors[key] = str(error)
+                if isinstance(error, HTTPError) and (
+                    error.code == 429 or error.headers.get('X-RateLimit-Remaining') == '0'
+                ):
+                    throttled_hosts.add(host)
+            else:
+                with db:
+                    db.execute('INSERT OR REPLACE INTO polls VALUES (?, ?, ?, ?)',
+                               (key, time.time(), 0, None))
+        for (key,) in db.execute('SELECT source FROM publishers'):
+            if any(re.fullmatch(profile['source'], key) for profile in active_profiles):
+                host, repo = key.split('/', 1)
+                sources.setdefault(key, {'host': host, 'repo': repo})
+
+    for key, channel in config.get('channels', {}).items():
+        if key in sources:
+            sources[key] = {**sources[key], 'channel': channel}
+    poll_rows = {row[0]: (row[1], row[2]) for row in db.execute('SELECT source, updated, retry_after FROM polls')}
+    now = time.time()
+    work = []
+    for key in sorted(sources, key=lambda key: poll_rows.get(key, (0, 0))[0]):
+        source = sources[key]
+        retry_after = poll_rows.get(key, (0, 0))[1] or 0
+        if retry_after > now and source.get('channel') not in {'stable_git_tag', 'git_branch'}:
+            continue
+        previous = (json.loads(row[0]) for row in db.execute(
+            'SELECT payload FROM releases WHERE source = ?', (key,)))
+        known = {row['release_key']: row['revision'] for row in previous if 'release_key' in row}
+        work.append((key, source, known))
+
+    def fetch_one(item):
+        key, source, known = item
+        git_channel = source.get('channel') in {'stable_git_tag', 'git_branch'}
+        with throttle_lock:
+            if source['host'] in throttled_hosts and not git_channel:
+                return key, None, None, 0, True
+        try:
+            return key, list(candidates(source, known)), None, 0, False
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            retry = time.time() + 1800
+            if isinstance(error, HTTPError):
+                reset = error.headers.get('X-RateLimit-Reset', '')
+                header_retry = error.headers.get('Retry-After', '')
+                if reset.isdigit() and error.code in {403, 429}:
+                    retry = max(retry, int(reset))
+                if header_retry.isdigit():
+                    retry = max(retry, time.time() + int(header_retry))
+                if error.code == 429 or error.headers.get('X-RateLimit-Remaining') == '0':
+                    with throttle_lock:
+                        throttled_hosts.add(source['host'])
+            return key, None, str(error), retry, False
+
+    max_workers = max(1, min(int(config.get('poll_workers', 6)), len(work))) if work else 1
+    if max_workers == 1:
+        results = [fetch_one(item) for item in work]
+    else:
+        results = []
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for future in as_completed(pool.submit(fetch_one, item) for item in work):
+                results.append(future.result())
+
+    for key, found, error_message, retry_after, skipped in results:
+        if skipped:
+            continue
+        if error_message is not None:
+            errors[key] = error_message
+        else:
+            observe(db, key, found, config)
+        with db:
+            db.execute('INSERT OR REPLACE INTO polls VALUES (?, ?, ?, ?)',
+                       (key, time.time(), retry_after, error_message))
+    return errors
+
+
+def _find_local_weight(job, expected_size, checksum):
+    """Reuse an already-present local GGUF with matching byte size and SHA-256."""
+    candidates_paths = []
+    local_pin = job.get('profile', {}).get('baseline', {}).get('local_path')
+    if local_pin:
+        candidates_paths.append(Path(local_pin).expanduser())
+    search_dirs = job.get('profile', {}).get('artifact_search_dirs', ['~/models/amd-llm'])
+    for raw_dir in search_dirs:
+        directory = Path(raw_dir).expanduser()
+        if directory.is_dir():
+            candidates_paths.extend(directory.rglob('*.gguf'))
+    seen = set()
+    for path in candidates_paths:
+        try:
+            resolved = path.resolve(strict=True)
+            if resolved in seen or not resolved.is_file() or resolved.stat().st_size != expected_size:
+                continue
+            seen.add(resolved)
+            with resolved.open('rb') as handle:
+                if hashlib.file_digest(handle, 'sha256').hexdigest() == checksum:
+                    return resolved
+        except OSError:
+            continue
+    return None
+
+
+def stage_model(state, job):
+    """Fetch one configured GGUF into a checksum-addressed cache with HTTP Range resume."""
+    pattern = job['profile'].get('model_file')
+    if pattern is None:
+        return None
+    matches = [item for item in job['release'].get('files', [])
+               if re.fullmatch(pattern, item['name']) and item['name'].endswith('.gguf')]
+    if len(matches) != 1:
+        raise ValueError('Model file must match exactly one GGUF')
+    item = matches[0]
+    checksum = item['hash'] or ''
+    if not re.fullmatch(r'[a-f0-9]{64}', checksum) or not isinstance(item['size'], int):
+        raise ValueError('Model requires an upstream SHA-256 and file size')
+    cache = state / 'artifacts'
+    cache.mkdir(exist_ok=True)
+    target = cache / (checksum + '.gguf')
+    if target.exists():
+        with target.open('rb') as handle:
+            if hashlib.file_digest(handle, 'sha256').hexdigest() == checksum:
+                return str(target)
+        target.unlink()
+    if existing := _find_local_weight(job, item['size'], checksum):
+        target.symlink_to(existing)
+        return str(target)
+    limit = int(job['profile']['max_model_bytes'])
+    downloaded = target.with_suffix('.part')
+    resume_offset = 0
+    if downloaded.is_file():
+        part_size = downloaded.stat().st_size
+        if 0 < part_size < item['size']:
+            resume_offset = part_size
+        else:
+            downloaded.unlink(missing_ok=True)
+    remaining = item['size'] - resume_offset
+    if not 0 < item['size'] <= limit or shutil.disk_usage(cache).free < remaining + 2**31:
+        raise ValueError('Model exceeds the profile size or available disk budget')
+    host, repo = job['source'].split('/', 1)
+    if host != 'huggingface.co':
+        raise ValueError('GGUF staging requires a Hugging Face source')
+    revision = job['release']['revision']
+    filename = quote(item['name'], safe='/')
+    url = f'https://huggingface.co/{quote(repo, safe="/")}/resolve/{revision}/{filename}'
+    headers = {'User-Agent': 'autobench/1'}
+    if resume_offset:
+        headers['Range'] = f'bytes={resume_offset}-'
+    request = Request(url, headers=headers)
+    token = os.environ.get('HF_TOKEN')
+    if token:
+        request.add_unredirected_header('Authorization', 'Bearer ' + token)
+    deadline = time.monotonic() + 3600
+    try:
+        with build_opener(SafeRedirect()).open(request, timeout=60) as response:
+            status = getattr(response, 'status', 200)
+            resuming = bool(resume_offset and status == 206)
+            mode = 'ab' if resuming else 'wb'
+            total = resume_offset if resuming else 0
+            with downloaded.open(mode) as out:
+                while chunk := response.read(2**20):
+                    total += len(chunk)
+                    if total > item['size'] or time.monotonic() > deadline:
+                        downloaded.unlink(missing_ok=True)
+                        raise ValueError('Download exceeded expected size or time budget')
+                    out.write(chunk)
+        with downloaded.open('rb') as handle:
+            actual_hash = hashlib.file_digest(handle, 'sha256').hexdigest()
+        if downloaded.stat().st_size != item['size'] or actual_hash != checksum:
+            downloaded.unlink(missing_ok=True)
+            raise ValueError('Downloaded model differs from upstream size or SHA-256')
+        downloaded.replace(target)
+    except ValueError:
+        raise
+    # Transient OSError/network drops leave .part intact for Range resume on the next attempt.
+    return str(target)
+
+
+def labflow_recovery_pending():
+    directory = Path(os.environ.get('LABFLOW_STATE', str(Path.home() / '.local/state/labflow')))
+    return (directory / 'recovery.json').exists()
+
+
+def run_job(db, state):
+    # The lock spans the reservation and report. A crash is retried in a fresh directory.
+    with (state / 'worker.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if labflow_recovery_pending():
+            with db:
+                db.execute("UPDATE jobs SET state='deferred' WHERE state IN ('queued', 'running')")
+            print('Benchmark dispatch deferred while Labflow holds a recovery snapshot')
+            return
+        row = db.execute(
+            "SELECT id, payload FROM jobs WHERE state IN ('queued', 'running', 'deferred') "
+            "ORDER BY updated LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return
+        job_id, payload = row
+        job = json.loads(payload)
+        run = state / 'runs' / job_id / str(time.time_ns())
+        run.mkdir(parents=True)
+        with db:
+            db.execute("UPDATE jobs SET state='running', updated=? WHERE id=?", (time.time(), job_id))
+        write(run / 'job.json', job)
+        summary = {'job': job, 'host': platform.uname()._asdict(), 'status': 'failed'}
+        started = time.monotonic()
+        try:
+            profile = job['profile']
+            if not SHA.fullmatch(profile['baseline']['revision']):
+                raise ValueError('Baseline must be pinned to a commit')
+            # A pinned repeat uses the baseline artifact verified by the adapter's prepare step.
+            release = job['release']
+            baseline = profile['baseline']
+            pinned_repeat = (
+                release['revision'] == baseline['revision'] and 'files' not in release
+                and profile.get('prepare') and baseline.get('sha256')
+            )
+            model_path = None if pinned_repeat else stage_model(state, job)
+            if model_path:
+                job['model_path'] = model_path
+                write(run / 'job.json', job)
+            arguments = [str(run / 'job.json'), str(run)]
+            command = ['labflow', 'run', '--project', str(run), '--priority', '0']
+            if profile.get('freeze_attempt'):
+                entry = run / 'entry.py'
+                entry.write_text('import os, sys\nos.execv(sys.argv[1], sys.argv[1:])\n')
+                command += ['--freeze-script', str(entry), '--', '/usr/bin/python3', str(entry)]
+            else:
+                command += ['--']
+            command += [*profile['command'], *arguments]
+            env = {key: value for key, value in os.environ.items()
+                   if key not in {'GH_TOKEN', 'HF_TOKEN', 'GITHUB_TOKEN'}}
+            with (run / 'worker.log').open('w') as log:
+                if preparation := profile.get('prepare'):
+                    subprocess.run([*preparation, *arguments], stdout=log,
+                                   stderr=subprocess.STDOUT, check=True, env=env)
+                subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True, env=env)
+            result = json.loads((run / 'result.json').read_text())
+            if result['verdict'] not in {'improved', 'regressed', 'inconclusive', 'blocked'}:
+                raise ValueError('Invalid benchmark verdict')
+            summary.update(status=result['verdict'], result=result)
+        except (OSError, subprocess.CalledProcessError, ValueError, KeyError, ImportError) as error:
+            summary['error'] = str(error)
+            log_path = run / 'worker.log'
+            if isinstance(error, subprocess.CalledProcessError) and log_path.exists():
+                with log_path.open('rb') as log:
+                    log.seek(max(0, log_path.stat().st_size - 4096))
+                    tail = log.read().decode(errors='replace')
+                if 'GPU queue blocked by recovery.json' in tail or 'Recovery required before starting' in tail:
+                    summary.update(status='deferred', error='Waiting for Labflow recovery')
+        if summary['status'] == 'failed' and (run / 'performance.json').exists():
+            summary['partial_performance'] = json.loads((run / 'performance.json').read_text())
+        summary['elapsed_seconds'] = round(time.monotonic() - started, 2)
+        write(run / 'summary.json', summary)
+        label = job['release']['label']
+        lines = [f'# {job["source"]} {label}', '', f'**Verdict** {summary["status"]}', '',
+                 f'Candidate commit `{job["release"]["revision"]}`',
+                 f'Baseline commit `{job["profile"]["baseline"]["revision"]}`', '',
+                 '[Run inputs](job.json) · [Summary and environment](summary.json) · [Worker log](worker.log)']
+        if 'error' in summary:
+            lines.extend(['', summary['error']])
+        if 'partial_performance' in summary:
+            lines.extend(['', 'The performance stage completed before a later stage stopped.',
+                          '[Recorded performance](performance.json)'])
+        if 'result' in summary:
+            result = summary['result']
+            if reason := result.get('reason'):
+                lines.extend(['', reason])
+            for attempt in result.get('attempts', []):
+                lines.extend(['', f'[{attempt} engine log]({attempt}/engine.log)'])
+            for filename, title in [('probe-checkpoints.json', 'Probe checkpoints'),
+                                    ('serving.json', 'Concurrent serving trace'),
+                                    ('quality.json', 'Model quality checks'),
+                                    ('sweep.json', 'Offload and microbatch sweep')]:
+                if (run / filename).is_file():
+                    lines.append(f'[{title}]({filename})')
+            metrics = result.get('metrics', {})
+            if metrics:
+                lines.extend(['', '| Metric | Previous | New matched | New tuned |',
+                              '| --- | --- | --- | --- |'])
+                for metric, values in metrics.items():
+                    cells = [str(values.get(column, '—')).replace('|', r'\|')
+                             for column in ('baseline', 'matched', 'tuned')]
+                    lines.append('| ' + ' | '.join([metric.replace('|', r'\|'), *cells]) + ' |')
+        try:
+            receipt = run / 'benchmark-metrics.json'
+            metrics = json.loads(receipt.read_text()) if receipt.exists() else worker_metrics(run, summary)
+            save_card(run, metrics)
+            lines.extend(['', '[Benchmark infographic](benchmark.png) · [Chart data](benchmark-metrics.json)'])
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            # The inference verdict and raw receipts survive a reporting failure.
+            lines.extend(['', f'Infographic generation failed: {error}'])
+            print(f'Infographic generation failed for {run}: {error}')
+        (run / 'REPORT.md').write_text('\n'.join(lines) + '\n')
+        with db:
+            db.execute('UPDATE jobs SET state=?, updated=? WHERE id=?',
+                       (summary['status'], time.time(), job_id))
+        if summary['status'] != 'deferred':
+            cleanup_run_scratch(run)
+            _cleanup_temp_docker_image(run)
+        default_state = Path(__file__).with_name('.autobench').resolve()
+        wiki_builder = Path(__file__).with_name('wiki') / 'build.py'
+        if state.resolve() == default_state and wiki_builder.is_file():
+            try:
+                subprocess.run([sys.executable, str(wiki_builder)], check=False, timeout=120)
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+
+def _path_bytes(path):
+    if path.is_symlink():
+        return 0
+    if path.is_file():
+        return path.stat().st_size
+    if path.is_dir():
+        return sum(p.stat().st_size for p in path.rglob('*') if p.is_file() and not p.is_symlink())
+    return 0
+
+
+def cleanup_run_scratch(run_dir, *, dry_run=False):
+    """Remove bulky temporary build trees and unpacked runtimes from a finished run."""
+    run_dir = Path(run_dir)
+    if not run_dir.is_dir():
+        return 0
+    reclaimed = 0
+    targets = []
+    for name in ('llama-source', 'baseline-runtime', 'candidate-runtime'):
+        p = run_dir / name
+        if p.exists() or p.is_symlink():
+            targets.append(p)
+    for tar in run_dir.glob('llama-prism-*.tar.gz'):
+        targets.append(tar)
+    for child in run_dir.iterdir():
+        if SHA.fullmatch(child.name) and child.is_dir() and not child.is_symlink():
+            targets.append(child)
+    for target in targets:
+        try:
+            reclaimed += _path_bytes(target)
+            if not dry_run:
+                if target.is_symlink() or target.is_file():
+                    target.unlink(missing_ok=True)
+                elif target.is_dir():
+                    shutil.rmtree(target)
+        except OSError:
+            continue
+    return reclaimed
+
+
+def _cleanup_temp_docker_image(run_dir):
+    """Remove a freshly built candidate Docker image labeled autobench.temporary=true."""
+    iid_file = Path(run_dir) / 'candidate-image.txt'
+    if not iid_file.is_file():
+        return
+    try:
+        image_id = iid_file.read_text().strip()
+        if not re.fullmatch(r'sha256:[a-f0-9]{64}', image_id):
+            return
+        label = subprocess.check_output(
+            ['docker', 'image', 'inspect', '--format', '{{index .Config.Labels "autobench.temporary"}}', image_id],
+            text=True, stderr=subprocess.DEVNULL, timeout=15,
+        ).strip()
+        if label == 'true':
+            subprocess.run(['docker', 'image', 'rm', image_id],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def cmd_gc(db, state, config, args):
+    reclaimed_runs = 0
+    pruned_run_count = 0
+    if args.prune_runs:
+        runs_root = state / 'runs'
+        if runs_root.is_dir():
+            for attempt in sorted(runs_root.glob('*/*')):
+                if not attempt.is_dir() or not (attempt / 'summary.json').is_file():
+                    continue
+                freed = cleanup_run_scratch(attempt, dry_run=args.dry_run)
+                if freed:
+                    reclaimed_runs += freed
+                    pruned_run_count += 1
+        prefix = '[dry-run] Would reclaim' if args.dry_run else 'Reclaimed'
+        print(f'{prefix} {reclaimed_runs / 1e9:.2f} GB from {pruned_run_count} finished run(s).')
+
+    if args.max_artifact_gb is not None:
+        cache = state / 'artifacts'
+        if not cache.is_dir():
+            print('No artifacts cache directory.')
+            return
+        pinned_hashes = set()
+        for profile in config.get('profiles', []):
+            sha = (profile.get('baseline') or {}).get('sha256')
+            if sha:
+                pinned_hashes.add(sha)
+        for (payload,) in db.execute(
+            "SELECT payload FROM jobs WHERE state IN ('queued', 'running', 'deferred')"
+        ).fetchall():
+            job = json.loads(payload)
+            for item in job.get('release', {}).get('files', []):
+                if item.get('hash'):
+                    pinned_hashes.add(item['hash'])
+            sha = (job.get('profile', {}).get('baseline') or {}).get('sha256')
+            if sha:
+                pinned_hashes.add(sha)
+        files = []
+        total_bytes = 0
+        for path in cache.glob('*.gguf'):
+            if path.is_symlink():
+                continue
+            stat = path.stat()
+            total_bytes += stat.st_size
+            files.append((stat.st_mtime, stat.st_size, path))
+        budget = int(args.max_artifact_gb * 1e9)
+        reclaimed_artifacts = 0
+        evicted = 0
+        for _, size, path in sorted(files):
+            if total_bytes - reclaimed_artifacts <= budget:
+                break
+            if path.stem in pinned_hashes and not args.include_pinned:
+                continue
+            reclaimed_artifacts += size
+            evicted += 1
+            if not args.dry_run:
+                path.unlink(missing_ok=True)
+            else:
+                print(f'  [dry-run] evict {path.name} ({size / 1e9:.2f} GB)')
+        prefix = '[dry-run] Would evict' if args.dry_run else 'Evicted'
+        print(f'{prefix} {evicted} artifact(s) ({reclaimed_artifacts / 1e9:.2f} GB); '
+              f'remaining cache ~{(total_bytes - reclaimed_artifacts) / 1e9:.2f} GB '
+              f'(budget {args.max_artifact_gb:g} GB).')
+
+
+def format_age(timestamp, now=None):
+    if not timestamp:
+        return '-'
+    delta = max(0, int((now or time.time()) - timestamp))
+    if delta < 60:
+        return f'{delta}s'
+    if delta < 3600:
+        return f'{delta // 60}m'
+    if delta < 86400:
+        return f'{delta // 3600}h'
+    return f'{delta // 86400}d'
+
+
+def latest_run_dir(state, job_id):
+    runs_dir = state / 'runs' / job_id
+    if not runs_dir.is_dir():
+        return None
+    attempts = sorted((p for p in runs_dir.iterdir() if p.is_dir()), key=lambda p: p.name)
+    return attempts[-1] if attempts else None
+
+
+def latest_run_summary(state, job_id):
+    attempt = latest_run_dir(state, job_id)
+    if not attempt:
+        return None, None
+    summary_path = attempt / 'summary.json'
+    if not summary_path.is_file():
+        return attempt, None
+    try:
+        return attempt, json.loads(summary_path.read_text())
+    except (OSError, ValueError):
+        return attempt, None
+
+
+def resolve_job_ids(db, prefixes):
+    all_ids = [row[0] for row in db.execute('SELECT id FROM jobs')]
+    resolved = []
+    for prefix in prefixes:
+        matches = [job_id for job_id in all_ids if job_id.startswith(prefix)]
+        if not matches:
+            raise ValueError(f'No job matches prefix {prefix!r}')
+        if len(matches) > 1:
+            raise ValueError(f'Ambiguous job prefix {prefix!r} ({len(matches)} matches)')
+        resolved.append(matches[0])
+    return resolved
+
+
+def cmd_status(db, state, args):
+    counts = {table: db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
+              for table in ('releases', 'publishers', 'jobs')}
+    state_counts = Counter(row[0] for row in db.execute('SELECT state FROM jobs'))
+    breakdown = ', '.join(f'{n} {st}' for st, n in state_counts.most_common())
+    print(f"releases: {counts['releases']}  |  publishers: {counts['publishers']}  |  "
+          f"jobs: {counts['jobs']}" + (f' ({breakdown})' if breakdown else ''))
+    rows = db.execute('SELECT id, payload, state, updated FROM jobs ORDER BY updated DESC').fetchall()
+    filtered = []
+    for job_id, payload, job_state, updated in rows:
+        if args.state and job_state != args.state:
+            continue
+        job = json.loads(payload)
+        source = job.get('source', '?')
+        if args.source and args.source.casefold() not in source.casefold():
+            continue
+        filtered.append((job_id, job, job_state, updated))
+    if not filtered:
+        print('No matching jobs.')
+        return
+    shown = filtered if args.all or args.limit == 0 else filtered[:args.limit]
+    now = time.time()
+    print(f"\n{'ID':8s}  {'STATE':12s}  {'AGE':>4s}  {'SOURCE':42s}  {'RELEASE':14s}  DETAIL")
+    print('-' * 110)
+    for job_id, job, job_state, updated in shown:
+        source = job.get('source', '?')
+        short_source = source.removeprefix('huggingface.co/').removeprefix('github.com/')
+        if len(short_source) > 42:
+            short_source = short_source[:39] + '...'
+        label = str(job.get('release', {}).get('label', '?'))[:14]
+        _, summary = latest_run_summary(state, job_id)
+        detail = ''
+        if summary:
+            detail = (summary.get('result') or {}).get('reason') or summary.get('error') or ''
+            detail = ' '.join(detail.split())
+            if len(detail) > 64:
+                detail = detail[:61] + '...'
+        print(f'{job_id[:8]:8s}  {job_state:12s}  {format_age(updated, now):>4s}  '
+              f'{short_source:42s}  {label:14s}  {detail}')
+    if len(filtered) > len(shown):
+        print(f'\nShowing {len(shown)} of {len(filtered)} jobs (use --all or --limit 0 to see all).')
+
+
+def cmd_show(db, state, args):
+    job_id, = resolve_job_ids(db, [args.job])
+    payload, job_state, updated = db.execute(
+        'SELECT payload, state, updated FROM jobs WHERE id = ?', (job_id,)
+    ).fetchone()
+    job = json.loads(payload)
+    when = datetime.fromtimestamp(updated, timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC') if updated else '-'
+    print(f'Job:       {job_id}')
+    print(f'State:     {job_state} (updated {when})')
+    print(f'Source:    {job.get("source")}')
+    release = job.get('release', {})
+    print(f'Release:   {release.get("label")} ({release.get("revision")})')
+    profile = job.get('profile', {})
+    print(f'Baseline:  {profile.get("baseline", {}).get("revision")}')
+    if workload := profile.get('workload'):
+        print(f'Workload:  {workload}')
+    runs_dir = state / 'runs' / job_id
+    attempts = sorted((p for p in runs_dir.iterdir() if p.is_dir()), key=lambda p: p.name) if runs_dir.is_dir() else []
+    print(f'Attempts:  {len(attempts)}')
+    if attempts:
+        latest = attempts[-1]
+        print(f'Latest:    {latest}')
+        for name in ('REPORT.md', 'benchmark.png', 'worker.log'):
+            if (latest / name).is_file():
+                print(f'  {name:14s} {latest / name}')
+        _, summary = latest_run_summary(state, job_id)
+        if summary:
+            if elapsed := summary.get('elapsed_seconds'):
+                print(f'Elapsed:   {elapsed}s')
+            if error := summary.get('error'):
+                print(f'Error:     {error}')
+            result = summary.get('result') or {}
+            if reason := result.get('reason'):
+                print(f'Reason:    {reason}')
+            if metrics := result.get('metrics'):
+                print('Metrics:')
+                for metric, values in metrics.items():
+                    base = values.get('baseline', '—')
+                    matched = values.get('matched', values.get('tuned', '—'))
+                    print(f'  {metric:28s} baseline={base}  candidate={matched}')
+
+
+def cmd_cancel(db, args):
+    if args.jobs:
+        targets = resolve_job_ids(db, args.jobs)
+        eligible = {'queued', 'deferred'}
+        changed = 0
+        with db:
+            for job_id in targets:
+                row = db.execute('SELECT state FROM jobs WHERE id = ?', (job_id,)).fetchone()
+                if row and row[0] in eligible:
+                    db.execute("UPDATE jobs SET state='cancelled', updated=? WHERE id=?",
+                               (time.time(), job_id))
+                    changed += 1
+                    print(f'cancelled {job_id[:8]} (was {row[0]})')
+                elif row:
+                    print(f'skipped   {job_id[:8]} (state is {row[0]})')
+        print(f'Cancelled {changed} job(s).')
+        return
+    if not args.source:
+        raise SystemExit('Specify job ID prefixes or --source to cancel.')
+    target_state = args.state or 'queued'
+    changed = 0
+    with db:
+        for job_id, payload, job_state in db.execute(
+            'SELECT id, payload, state FROM jobs WHERE state = ?', (target_state,)
+        ).fetchall():
+            source = json.loads(payload).get('source', '')
+            if args.source.casefold() in source.casefold():
+                db.execute("UPDATE jobs SET state='cancelled', updated=? WHERE id=?",
+                           (time.time(), job_id))
+                changed += 1
+                print(f'cancelled {job_id[:8]}  {source}')
+    print(f'Cancelled {changed} job(s).')
+
+
+def cmd_retry(db, args):
+    retryable = {'failed', 'cancelled', 'deferred'}
+    targets = []
+    if args.jobs:
+        for job_id in resolve_job_ids(db, args.jobs):
+            row = db.execute('SELECT state FROM jobs WHERE id = ?', (job_id,)).fetchone()
+            if row and row[0] in retryable:
+                targets.append((job_id, row[0]))
+            elif row:
+                print(f'skipped {job_id[:8]} (state is {row[0]})')
+    elif args.failed or args.source:
+        for job_id, payload, job_state in db.execute('SELECT id, payload, state FROM jobs').fetchall():
+            if job_state not in retryable:
+                continue
+            if args.failed and job_state != 'failed':
+                continue
+            source = json.loads(payload).get('source', '')
+            if args.source and args.source.casefold() not in source.casefold():
+                continue
+            targets.append((job_id, job_state))
+    else:
+        raise SystemExit('Specify job ID prefixes, --failed, or --source to retry.')
+    with db:
+        for job_id, prev in targets:
+            db.execute("UPDATE jobs SET state='queued', updated=? WHERE id=?", (time.time(), job_id))
+            print(f'queued {job_id[:8]} (was {prev})')
+    print(f'Re-queued {len(targets)} job(s).')
+
+
+def cmd_enqueue(db, config, args):
+    runnable = [p for p in config.get('profiles', []) if p.get('command')]
+    query = args.profile.casefold()
+    matches = [p for p in runnable if query in (p.get('watch') or p['source']).casefold()]
+    if not matches:
+        raise SystemExit(f'No runnable profile matches {args.profile!r}')
+    if len(matches) > 1:
+        names = ', '.join(p.get('watch') or p['source'] for p in matches)
+        raise SystemExit(f'Multiple profiles match {args.profile!r}: {names}')
+    profile = matches[0]
+    source_key = profile.get('watch')
+    rows = db.execute('SELECT source, identity, payload FROM releases').fetchall()
+    matching_releases = [
+        (src, ident, json.loads(payload)) for src, ident, payload in rows
+        if re.fullmatch(profile['source'], src)
+    ]
+    if args.revision:
+        if not SHA.fullmatch(args.revision):
+            raise SystemExit('Revision must be a full 40-character SHA')
+        chosen = next((r for r in matching_releases if r[2].get('revision') == args.revision), None)
+        if chosen:
+            key, identity, release = chosen
+        else:
+            if not source_key:
+                raise SystemExit('Profile lacks a concrete watch key for synthetic revisions')
+            key = source_key
+            release = {'revision': args.revision, 'label': args.label or args.revision[:12]}
+            identity = digest([release['revision'], release['label']])
+    else:
+        if not matching_releases:
+            raise SystemExit(f'No observed releases in DB for {profile.get("watch") or profile["source"]}')
+        key, identity, release = matching_releases[-1]
+    job = {'source': key, 'release': release, 'profile': profile}
+    job_id = digest([key, identity, profile])
+    with db:
+        db.execute('INSERT OR REPLACE INTO jobs VALUES (?, ?, ?, ?)',
+                   (job_id, json.dumps(job), 'queued', time.time()))
+    print(f'queued {job_id[:8]}  {key}  {release.get("label")} ({release.get("revision")[:12]})')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', type=Path, default=Path(__file__).with_name('sources.toml'))
+    parser.add_argument('--state', type=Path, default=Path(__file__).with_name('.autobench'))
+    sub = parser.add_subparsers(dest='action', required=True)
+    sub.add_parser('inventory', help='Scan local repos and HF cache into inventory.json')
+    sub.add_parser('poll', help='Poll configured upstreams for new releases')
+    sub.add_parser('work', help='Execute one queued benchmark job via Labflow')
+
+    p_status = sub.add_parser('status', help='Show summary counts and recent jobs')
+    p_status.add_argument('--state', dest='state_filter',
+                          choices=['queued', 'running', 'deferred', 'improved', 'regressed',
+                                   'inconclusive', 'blocked', 'failed', 'cancelled'])
+    p_status.add_argument('--source', help='Filter by source substring')
+    p_status.add_argument('--limit', type=int, default=30, help='Max rows to show (0 for all)')
+    p_status.add_argument('--all', action='store_true', help='Show all matching jobs')
+
+    p_show = sub.add_parser('show', help='Inspect one job by ID or unique prefix')
+    p_show.add_argument('job', help='Job ID or unique prefix')
+
+    p_cancel = sub.add_parser('cancel', help='Cancel queued or deferred jobs')
+    p_cancel.add_argument('jobs', nargs='*', help='Job ID prefixes')
+    p_cancel.add_argument('--source', help='Cancel matching jobs for this source substring')
+    p_cancel.add_argument('--state', dest='cancel_state', choices=['queued', 'deferred'], default='queued')
+
+    p_retry = sub.add_parser('retry', help='Re-queue failed, cancelled, or deferred jobs')
+    p_retry.add_argument('jobs', nargs='*', help='Job ID prefixes')
+    p_retry.add_argument('--failed', action='store_true', help='Retry all failed jobs')
+    p_retry.add_argument('--source', help='Filter by source substring')
+
+    p_enqueue = sub.add_parser('enqueue', help='Queue a job for a runnable profile')
+    p_enqueue.add_argument('profile', help='Substring matching a runnable profile')
+    p_enqueue.add_argument('--revision', help='Explicit 40-char commit SHA (defaults to latest observed)')
+    p_enqueue.add_argument('--label', help='Optional label when supplying an unobserved revision')
+
+    p_releases = sub.add_parser('releases', help='List observed upstream releases')
+    p_releases.add_argument('--source', help='Filter by source substring')
+
+    p_profiles = sub.add_parser('profiles', help='List configured benchmark profiles')
+    p_profiles.add_argument('--runnable', action='store_true', help='Only show profiles with a command')
+
+    sub.add_parser('validate', help='Validate sources.toml profiles, templates, and paths')
+
+    p_gc = sub.add_parser('gc', help='Reclaim scratch build dirs and enforce artifact cache budget')
+    p_gc.add_argument('--prune-runs', action='store_true',
+                      help='Delete leftover build trees and unpacked runtimes in completed runs')
+    p_gc.add_argument('--max-artifact-gb', type=float, default=None,
+                      help='LRU-evict unpinned cached GGUFs down to this size in GB')
+    p_gc.add_argument('--include-pinned', action='store_true',
+                      help='Allow evicting baseline-pinned artifacts too (they will re-stage if needed)')
+    p_gc.add_argument('--dry-run', action='store_true', help='Report what would be removed without deleting')
+
+    args = parser.parse_args()
+    config = load_config(args.config)
+    if args.action == 'validate':
+        issues = validate_config(config)
+        runnable = sum(1 for p in config.get('profiles', []) if p.get('command'))
+        if issues:
+            for issue in issues:
+                print('ERROR:', issue)
+            raise SystemExit(1)
+        print(f'OK: {len(config.get("profiles", []))} profiles ({runnable} runnable), 0 errors.')
+        return
+    state = args.state.expanduser().resolve()
+    state.mkdir(parents=True, exist_ok=True)
+    inventory_file = state / 'inventory.json'
+    stale_inventory = not inventory_file.exists() or time.time() - inventory_file.stat().st_mtime > 86400
+    if args.action == 'inventory' or (args.action == 'poll' and stale_inventory):
+        inventory = discover(config)
+        write(inventory_file, inventory)
+        print(f'{len(inventory["sources"])} sources, '
+              f'{len(inventory["unresolved_artifacts"])} unresolved artifacts')
+    with open_db(state / 'state.sqlite') as db:
+        if args.action == 'poll':
+            with (state / 'poll.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                errors = poll(db, config, json.loads(inventory_file.read_text()))
+                write(state / 'poll-errors.json', errors)
+                print(f'Poll completed with {len(errors)} source errors')
+        elif args.action == 'work':
+            run_job(db, state)
+        elif args.action == 'releases':
+            for source, payload in db.execute('SELECT source, payload FROM releases ORDER BY source'):
+                if args.source and args.source.casefold() not in source.casefold():
+                    continue
+                release = json.loads(payload)
+                print(source, release['label'], release['revision'], release['url'])
+        elif args.action == 'profiles':
+            for profile in config.get('profiles', []):
+                if args.runnable and not profile.get('command'):
+                    continue
+                source = profile.get('watch', profile['source'])
+                status = 'runnable' if profile.get('command') else 'pending'
+                if profile.get("history"):
+                    status += " (historical baseline)"
+                print(f'{status}\t{source}\t{profile.get("workload", "configured adapter")}\t'
+                      f'{profile.get("requires", "")}')
+        elif args.action == 'status':
+            args.state = args.state_filter
+            cmd_status(db, state, args)
+        elif args.action == 'show':
+            cmd_show(db, state, args)
+        elif args.action == 'cancel':
+            args.state = args.cancel_state
+            cmd_cancel(db, args)
+        elif args.action == 'retry':
+            cmd_retry(db, args)
+        elif args.action == 'enqueue':
+            cmd_enqueue(db, config, args)
+        elif args.action == 'gc':
+            if not args.prune_runs and args.max_artifact_gb is None:
+                args.prune_runs = True
+            cmd_gc(db, state, config, args)
+
+
+if __name__ == '__main__':
+    main()

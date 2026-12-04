@@ -1,0 +1,9 @@
+[Unit]
+Description=Process one pinned Autobench job through Labflow
+
+[Service]
+Type=oneshot
+TimeoutStartSec=6h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+WorkingDirectory=%h/.t3/projects/autobench
+ExecStart=/usr/bin/python3 autobench.py work

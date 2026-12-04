@@ -1,0 +1,10 @@
+[Unit]
+Description=Dispatch queued Autobench jobs
+
+[Timer]
+OnStartupSec=3min
+OnUnitInactiveSec=10min
+OnCalendar=*:0/10
+
+[Install]
+WantedBy=timers.target

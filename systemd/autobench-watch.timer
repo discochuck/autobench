@@ -1,0 +1,9 @@
+[Unit]
+Description=Check model and engine upstreams every 30 minutes
+
+[Timer]
+OnStartupSec=2min
+OnUnitInactiveSec=30min
+
+[Install]
+WantedBy=timers.target
