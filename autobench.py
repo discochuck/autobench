@@ -643,7 +643,9 @@ def run_job(db, state):
             "ORDER BY updated LIMIT 1"
         ).fetchone()
         if row is None:
+            _notify_unreported_recent(db, state)
             return
+        _notify_unreported_recent(db, state)
         job_id, payload = row
         job = json.loads(payload)
         run = state / 'runs' / job_id / str(time.time_ns())
@@ -754,6 +756,72 @@ def run_job(db, state):
                 subprocess.run([sys.executable, str(wiki_builder)], check=False, timeout=120)
             except (OSError, subprocess.SubprocessError):
                 pass
+        _notify_run_complete(state, job_id, job, summary, run)
+
+
+def _load_notified(state):
+    path = state / 'notified-runs.json'
+    if not path.is_file():
+        return set()
+    try:
+        data = json.loads(path.read_text())
+        return set(data) if isinstance(data, list) else set()
+    except (OSError, ValueError):
+        return set()
+
+
+def _mark_notified(state, marker):
+    seen = _load_notified(state)
+    seen.add(marker)
+    write(state / 'notified-runs.json', sorted(seen))
+
+
+def _notify_run_complete(state, job_id, job, summary, run):
+    """POST a lightweight JSON notification to .autobench/notify-webhook.url if configured."""
+    url_file = state / 'notify-webhook.url'
+    if not url_file.is_file():
+        return False
+    url = url_file.read_text().strip()
+    if not url.startswith(('https://', 'http://')):
+        return False
+    marker = f'{job_id}:{Path(run).name}'
+    if marker in _load_notified(state):
+        return False
+    payload = {
+        'job_id': job_id,
+        'source': job.get('source'),
+        'release': job.get('release', {}).get('label'),
+        'revision': job.get('release', {}).get('revision'),
+        'status': summary.get('status'),
+        'elapsed_seconds': summary.get('elapsed_seconds'),
+        'run_dir': str(run),
+    }
+    req = Request(url, data=json.dumps(payload).encode(),
+                  headers={'User-Agent': 'autobench/1', 'Content-Type': 'application/json'})
+    try:
+        with urlopen(req, timeout=15) as resp:
+            resp.read(1024)
+        _mark_notified(state, marker)
+        return True
+    except OSError as err:
+        print(f'Webhook notification failed for {job_id[:8]}: {err}')
+        return False
+
+
+def _notify_unreported_recent(db, state):
+    """Catch any run finished in the last 2 hours that didn't fire the webhook yet."""
+    if not (state / 'notify-webhook.url').is_file():
+        return
+    cutoff = time.time() - 7200
+    for job_id, payload, job_state, updated in db.execute(
+        "SELECT id, payload, state, updated FROM jobs "
+        "WHERE state NOT IN ('queued', 'running', 'deferred', 'cancelled') AND updated >= ? "
+        "ORDER BY updated ASC",
+        (cutoff,),
+    ).fetchall():
+        attempt, summary = latest_run_summary(state, job_id)
+        if attempt and summary:
+            _notify_run_complete(state, job_id, json.loads(payload), summary, attempt)
 
 
 def _path_bytes(path):

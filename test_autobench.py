@@ -479,6 +479,31 @@ class TemplatesStagingAndGCTests(unittest.TestCase):
         self.assertEqual(sections['Decode']['rows'][0]['values'], [42.5])
         self.assertEqual(sections['Prefill']['rows'][0]['values'], [1000.0])
 
+    def test_webhook_notification_fires_once_per_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            (state / 'notify-webhook.url').write_text('https://example.invalid/hook\n')
+            run = state / 'runs' / 'abc' / '12345'
+            run.mkdir(parents=True)
+            calls = []
+
+            class FakeResp:
+                def read(self, n=-1): return b'ok'
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            def fake_open(req, timeout=15):
+                calls.append(json.loads(req.data.decode()))
+                return FakeResp()
+
+            job = {'source': 'github.com/team/eng', 'release': {'label': 'v1', 'revision': 'a' * 40}}
+            summary = {'status': 'improved', 'elapsed_seconds': 12.5}
+            with patch('autobench.urlopen', side_effect=fake_open):
+                self.assertTrue(autobench._notify_run_complete(state, 'abc', job, summary, run))
+                self.assertFalse(autobench._notify_run_complete(state, 'abc', job, summary, run))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]['status'], 'improved')
+
 
 if __name__ == '__main__':
     unittest.main()
