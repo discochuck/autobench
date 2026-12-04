@@ -29,6 +29,9 @@ command = ['/usr/bin/python3', 'adapters/gguf-model.py', 'run']
 builder_image = 'sha256:c69f0a392000f8f9fc1897db39fcb6f684c0230d38fc847eb8a1155fcba28b02'
 freeze_attempt = true
 gpu_layers = 99
+context_size = 131072
+prefill_lengths = [4096, 8192, 16384, 32768, 65536, 126976]
+default_engine_flags = ['--flash-attn', 'on', '--cache-type-k', 'q4_0', '--cache-type-v', 'q4_0']
 prepare = ['/usr/bin/python3', 'adapters/llama-engine.py']
 command = ['/usr/bin/python3', 'adapters/gguf-model.py', 'run']
 
@@ -36,11 +39,15 @@ command = ['/usr/bin/python3', 'adapters/gguf-model.py', 'run']
 image = 'sha256:ae608f9d76101704c6b0f0e5f915c2f3ccacde71feb584e1ead6d3076fcf203c'
 freeze_attempt = true
 gpu_layers = 99
+context_size = 131072
+prefill_lengths = [4096, 8192, 16384, 32768, 65536, 126976]
+default_engine_flags = ['--flash-attn', 'on', '--cache-type-k', 'q4_0', '--cache-type-v', 'q4_0']
 prepare = ['/usr/bin/python3', 'adapters/prism-engine.py']
 command = ['/usr/bin/python3', 'adapters/gguf-model.py', 'run']
 
 [defaults.maya_engine]
 freeze_attempt = true
+context_size = 131072
 prepare = ['/usr/bin/python3', 'adapters/maya-prepare.py']
 command = ['/usr/bin/python3', 'adapters/maya-screen.py']
 

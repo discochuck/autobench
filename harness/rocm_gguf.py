@@ -278,8 +278,8 @@ class Experiment:
 
     def template(self, text):
         prompt=api('/apply-template',{'messages':[{'role':'user','content':text}],
-                    'chat_template_kwargs':{'enable_thinking':False}})['prompt']
-        return api('/tokenize',{'content':prompt,'add_special':False,'parse_special':True})['tokens']
+                    'chat_template_kwargs':{'enable_thinking':False}}, timeout=60)['prompt']
+        return api('/tokenize',{'content':prompt,'add_special':False,'parse_special':True}, timeout=60)['tokens']
 
     def prepare(self):
         skill = _bench_prompts

@@ -125,7 +125,8 @@ def judge_bracket(comparisons, *, same_build=False, quality_regressed=False,
     }
 
 
-def judge_gguf_screen(before, candidate, after, prefill_lengths, *, same_build=False, quality=None):
+def judge_gguf_screen(before, candidate, after, prefill_lengths, *,
+                      same_build=False, quality=None, context_size=12288):
     comparisons = [
         ('decode', candidate['c1_decode'], before['c1_decode'], after['c1_decode'], 'higher', 0.05, 0.03),
         ('ttft', candidate['ttft_short_s'], before['ttft_short_s'], after['ttft_short_s'], 'lower', 0.10, 0.10),
@@ -150,10 +151,11 @@ def judge_gguf_screen(before, candidate, after, prefill_lengths, *, same_build=F
         base_ok = quality_suite_passed(quality['baseline']) if 'baseline' in quality else True
         quality_regressed = base_ok and not cand_ok
         quality_both_failed = (not base_ok) and (not cand_ok)
+    ctx_k = f'{context_size // 1024}K' if context_size >= 1024 else str(context_size)
     return judge_bracket(
         comparisons, same_build=same_build,
         quality_regressed=quality_regressed, quality_both_failed=quality_both_failed,
-        headroom_regressed=headroom_regressed, screen_label='12K GGUF screen',
+        headroom_regressed=headroom_regressed, screen_label=f'{ctx_k} GGUF screen',
     )
 
 

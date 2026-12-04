@@ -5,6 +5,7 @@ set -euo pipefail
 fixture=$1
 out=$2
 engine=${3:-"$fixture/build/maya-hy4"}
+max_context=${4:-4096}
 test -n "${LABFLOW_JOB:-}"
 image=$(docker image inspect local/maya-hy4-build:roc72 --format '{{.Id}}')
 printf '%s\n' "$image" > "$out/image.txt"
@@ -16,7 +17,7 @@ docker run --pull never --rm --init --network none --memory 19g --memory-swap 19
     --device /dev/dxg --label "autobench.labflow-job=$LABFLOW_JOB" -e HSA_ENABLE_DXG_DETECTION=1 \
     -v /usr/lib/wsl/lib/libdxcore.so:/usr/lib/libdxcore.so:ro \
     -v "$fixture:$fixture:ro" -v "$engine:/autobench-engine:ro" \
-    "$image" /autobench-engine --pack "$fixture/maya-hy4" --gpus 0 --max-context 4096 \
+    "$image" /autobench-engine --pack "$fixture/maya-hy4" --gpus 0 --max-context "$max_context" \
     --chunk 256 --reserve-gb 1.5 --kv auto --vision off \
     --ids "@$fixture/prompt.ids" --gen 12 > "$out/tokens.log" 2> "$out/engine.log"
 

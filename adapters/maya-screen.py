@@ -29,7 +29,8 @@ def run(job, output):
             raise RuntimeError(f'Unexpected engine source for {label}')
         attempt = output / label
         attempt.mkdir()
-        subprocess.run([HERE / 'maya-smoke.sh', fixture, attempt, engine], check=True)
+        context_size = str(profile.get('context_size', 4096))
+        subprocess.run([HERE / 'maya-smoke.sh', fixture, attempt, engine, context_size], check=True)
 
     # Two arithmetic tokens give a compatibility result only.
     result = {'verdict': 'inconclusive', 'stage': 'matched compatibility',

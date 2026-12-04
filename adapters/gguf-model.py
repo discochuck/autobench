@@ -261,18 +261,22 @@ def run(job, output):
     if not os.environ.get('LABFLOW_JOB'):
         raise RuntimeError('A Labflow reservation is required')
     bench = importlib.import_module('harness.rocm_gguf')
+    profile = job['profile']
+    ctx = int(profile.get('context_size', 12288))
     run_id = hashlib.sha256(os.fsencode(output.resolve())).hexdigest()[:12]
     bench.configure(
         root=output,
         model_root=output.parent,
-        ctx=12288,
+        ctx=ctx,
         aux=f'autobench-gguf-sensor-{run_id}',
         candidate=f'autobench-gguf-candidate-{run_id}',
     )
     decode = bench.streaming
-    profile = job['profile']
     short = profile.get('screening_tier') == 'short' and not profile.get('hillclimb')
-    prefill_lengths = (512, 2048) if short else (4096, 8192)
+    if configured_prefills := profile.get('prefill_lengths'):
+        prefill_lengths = tuple(int(length) for length in configured_prefills)
+    else:
+        prefill_lengths = (512, 2048) if short else (4096, 8192)
     decode_tokens = 48 if short else 192
     power = bench.power()
 
@@ -450,12 +454,24 @@ def run(job, output):
             ttft, samples = (period['rows'] for period in periods)
             prefills = {}
             for length, tokens in self.prefills.items():
-                def prefill_set():
-                    stream(tokens, 1, self.watch)
-                    probes = [stream(tokens, 1, self.watch) for _ in range(3)]
-                    if any(row['timings']['prompt_n'] != int(length)
+                n_tok = int(length)
+                fixed_reps = profile.get('prefill_repeats')
+                if fixed_reps is not None:
+                    reps, do_warmup = int(fixed_reps), True
+                elif n_tok > 65536:
+                    reps, do_warmup = 1, False
+                elif n_tok >= 32768:
+                    reps, do_warmup = 2, False
+                else:
+                    reps, do_warmup = 3, True
+
+                def prefill_set(tokens=tokens, n_tok=n_tok, reps=reps, do_warmup=do_warmup):
+                    if do_warmup:
+                        stream(tokens, 1, self.watch)
+                    probes = [stream(tokens, 1, self.watch) for _ in range(reps)]
+                    if any(row['timings']['prompt_n'] != n_tok
                            or row['timings'].get('cache_n', 0) for row in probes):
-                        raise RuntimeError(f'Unexpected prompt length or cache reuse in {length}-token prefill')
+                        raise RuntimeError(f'Unexpected prompt length or cache reuse in {n_tok}-token prefill')
                     return probes
 
                 period = phase(f'prefill-{length}', prefill_set)
@@ -532,12 +548,14 @@ def run(job, output):
     args = ['--ctx-size', str(bench.CTX), '--parallel', '1', '--jinja',
             '--slots', '--host', '0.0.0.0', '--port', '8080',
             '--n-gpu-layers', str(profile['gpu_layers']), '--batch-size', '512',
-            '--ubatch-size', '256', '--fit', 'off', *profile.get('engine_flags', [])]
+            '--ubatch-size', '256', '--fit', 'off',
+            *profile.get('default_engine_flags', []), *profile.get('engine_flags', [])]
     configurations = {name: {'name': name, 'args': ['--model', name, *args]} for name in models}
     write(output / 'environment.json', {'images': images, 'runtimes': runtimes, 'configurations': configurations,
                                         'harness': str(HARNESS / 'rocm_gguf.py'),
                                         'harness_sha256': hashlib.sha256((HARNESS / 'rocm_gguf.py').read_bytes()).hexdigest(),
-                                        'power': power, 'contract': contract, 'prefill_lengths': prefill_lengths,
+                                        'power': power, 'contract': contract, 'context_size': bench.CTX,
+                                        'prefill_lengths': prefill_lengths,
                                         'decode_tokens': decode_tokens, 'runtime_hashes': runtime_hashes})
     def interrupt(signum, _frame):
         raise SystemExit(128 + signum)
@@ -573,7 +591,7 @@ def run(job, output):
             metrics[label] = {'baseline': round((extract(before) + extract(after)) / 2, 3),
                               'matched': round(extract(candidate), 3)}
         verdict, reason, verdict_details = judge_gguf_screen(
-            before, candidate, after, prefill_lengths, same_build=same_build,
+            before, candidate, after, prefill_lengths, same_build=same_build, context_size=bench.CTX,
         )
         result = {
             'verdict': verdict, 'metrics': metrics, 'reused_probe_sets': checkpoints.reused,
@@ -622,7 +640,7 @@ def run(job, output):
             )
             verdict, reason, verdict_details = judge_gguf_screen(
                 before, candidate, after, prefill_lengths,
-                same_build=same_build, quality=result['quality'],
+                same_build=same_build, quality=result['quality'], context_size=bench.CTX,
             )
             result.update(verdict=verdict, reason=reason, verdict_details=verdict_details)
         write(output / 'result.json', result)
