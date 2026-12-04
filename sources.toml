@@ -12,6 +12,8 @@ latest_only = true
 "github.com/mw00/project-maya" = "stable_git_tag"
 "github.com/prismml-eng/llama.cpp" = "stable_git_tag"
 "github.com/opensensenova/llama.cpp" = "git_branch"
+"github.com/niko1221/strata" = "stable_git_tag"
+"github.com/rustingstudio/rustingstrata" = "stable_git_tag"
 
 # Shared profile templates (merged into [[profiles]] via template = "<name>").
 # Relative adapter paths resolve against this file's directory; `source` regex is
@@ -53,6 +55,25 @@ context_size = 131072
 prepare = ['/usr/bin/python3', 'adapters/maya-prepare.py']
 command = ['/usr/bin/python3', 'adapters/maya-screen.py']
 
+[defaults.strata_engine]
+freeze_attempt = true
+context_size = 131072
+prefill_lengths = [4096, 8192, 16384, 32768, 65536, 130048]
+context_decode_tokens = 64
+engine_flags = ['--chunk', '16']
+prepare = ['/home/uv/models/amd-llm/inference-optimisation/20261119-maya-xs/.venv/bin/python', 'adapters/strata-engine.py', 'prepare']
+command = ['/home/uv/models/amd-llm/inference-optimisation/20261119-maya-xs/.venv/bin/python', 'adapters/strata-engine.py', 'run']
+
+[defaults.rustingstrata_engine]
+image = 'sha256:ae608f9d76101704c6b0f0e5f915c2f3ccacde71feb584e1ead6d3076fcf203c'
+freeze_attempt = true
+context_size = 131072
+prefill_lengths = [4096, 8192, 16384, 32768, 65536, 130048]
+context_decode_tokens = 64
+default_engine_flags = ['--kv', 'q4']
+prepare = ['/usr/bin/python3', 'adapters/rustingstrata-engine.py', 'prepare']
+command = ['/usr/bin/python3', 'adapters/rustingstrata-engine.py', 'run']
+
 # =============================================================================
 # Runnable inference engine profiles
 # =============================================================================
@@ -88,6 +109,23 @@ branch = 'master'
 workload = 'SenseNova llama.cpp fork A/B with the installed Loop 9B GGUF'
 fixture = '/home/uv/models/amd-llm/sensenova-loop/SenseNova-Loop-9B-Q4_K_M.gguf'
 baseline = {revision = '24ea7bb78410e0f0f7bbb362e37c60cd9ecfc761', image = 'sha256:ae608f9d76101704c6b0f0e5f915c2f3ccacde71feb584e1ead6d3076fcf203c', checkout = '/home/uv/models/amd-llm/sensenova-loop/source', runtime = '/home/uv/models/amd-llm/sensenova-loop/build/bin', server_sha256 = '95ec2305a2678e3859301d21a55f04ee972469f58126adbe5ca9b4d02208e50c', model_sha256 = '5528b06c41a92d0a2413e827ab08531be56b10f881606c6659361b5da507eeed'}
+
+[[profiles]]
+template = "strata_engine"
+watch = 'github.com/niko1221/strata'
+workload = "Windows HIP Strata 4K-128K A/B with Inkling-2-Mini SQ-10 and DFlash2"
+fixture = '/home/uv/models/amd-llm/inkling-strata/models/Inkling-2-Mini-SQ-10/Inkling-2-Mini-SQ-10.strata'
+tokenizer_dir = '/home/uv/models/amd-llm/inkling-strata/tokenizer'
+vendor_terminal = '/home/uv/models/amd-llm/engine-update-20261130/strata-source/Strata-0.2.23/terminal'
+shape = 'inkling2'
+baseline = {revision = '4560d03793482ef367294cfbd86a4df8d5679e72', tag = 'v0.2.23', exe = '/mnt/c/Users/chuck/strata-bench/0.2.23/engine/strata-inkling.exe', exe_sha256 = '37055306fba4d08e194b0127e600d4c7e2be27173f30b60502fd14fbb5c765fd'}
+
+[[profiles]]
+template = "rustingstrata_engine"
+watch = 'github.com/rustingstudio/rustingstrata'
+workload = "RustingStrata ROCm HIP 4K-128K A/B using the same Qwen3.8-27B GGUF as llama.cpp"
+fixture = '/home/uv/models/amd-llm/Huihui-Qwen3.8-27B-abliterated-GSQ-RCO-IQ3_S.gguf'
+baseline = {revision = '520799448cf3290624ddbd459a11b4965a1bc905', tag = 'v1.5.0', binary_sha256 = '2f1e142568beb92cd5c4c2e058687b2d13cf80dd69cbbb3f890bb7619cd1c0c8', model_sha256 = '329e01fc79dc8a49465e40adef8ed925935093b3dc8f7ee6da0c88ac7b5d3692'}
 
 # =============================================================================
 # Runnable GGUF model profiles
@@ -244,16 +282,6 @@ requires = "LM Studio release-feed adapter and host runtime"
 watch = 'registry.npmjs.org/@openclaw/llama-cpp-provider'
 workload = "Provider startup, streaming compatibility, and request overhead"
 requires = "npm release watcher and pinned OpenClaw/llama.cpp fixture"
-
-[[profiles]]
-watch = 'github.com/niko1221/strata'
-workload = "Flash-Next server A/B with fixed weights and context"
-requires = "Strata build and compatible checkpoint on this host"
-
-[[profiles]]
-watch = 'github.com/rustingstudio/rustingstrata'
-workload = "Vulkan engine A/B using the same Qwen GGUF as llama.cpp"
-requires = "Vulkan device access under WSL and quantization smoke test"
 
 [[profiles]]
 watch = 'github.com/turboderp-org/exllamav3'

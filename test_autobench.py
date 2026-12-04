@@ -441,8 +441,13 @@ class TemplatesStagingAndGCTests(unittest.TestCase):
         cfg = autobench.load_config(Path(__file__).with_name('sources.toml'))
         by_watch = {p.get('watch') or p['source']: p for p in cfg['profiles']}
         for key in ('github.com/ggml-org/llama.cpp', 'github.com/prismml-eng/llama.cpp',
-                    'github.com/opensensenova/llama.cpp', 'github.com/mw00/project-maya'):
+                    'github.com/opensensenova/llama.cpp', 'github.com/mw00/project-maya',
+                    'github.com/niko1221/strata', 'github.com/rustingstudio/rustingstrata'):
             self.assertEqual(by_watch[key]['context_size'], 131072, key)
+            self.assertTrue(by_watch[key].get('command'), f'{key} should be runnable')
+        for key in ('github.com/niko1221/strata', 'github.com/rustingstudio/rustingstrata'):
+            self.assertEqual(by_watch[key]['prefill_lengths'], [4096, 8192, 16384, 32768, 65536, 130048])
+            self.assertEqual(by_watch[key]['context_decode_tokens'], 64)
         prism = by_watch['github.com/prismml-eng/llama.cpp']
         self.assertIn('--flash-attn', prism['default_engine_flags'])
         self.assertIn('--spec-type', prism['engine_flags'])
