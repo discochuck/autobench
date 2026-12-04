@@ -441,23 +441,38 @@ class TemplatesStagingAndGCTests(unittest.TestCase):
         cfg = autobench.load_config(Path(__file__).with_name('sources.toml'))
         by_watch = {p.get('watch') or p['source']: p for p in cfg['profiles']}
         for key in ('github.com/ggml-org/llama.cpp', 'github.com/prismml-eng/llama.cpp',
-                    'github.com/opensensenova/llama.cpp', r'github\.com/mw00/project-maya'):
+                    'github.com/opensensenova/llama.cpp', 'github.com/mw00/project-maya'):
             self.assertEqual(by_watch[key]['context_size'], 131072, key)
         prism = by_watch['github.com/prismml-eng/llama.cpp']
         self.assertIn('--flash-attn', prism['default_engine_flags'])
         self.assertIn('--spec-type', prism['engine_flags'])
-        self.assertEqual(prism['prefill_lengths'], [4096, 8192, 16384, 32768, 65536, 126976])
+        self.assertEqual(prism['prefill_lengths'], [4096, 8192, 16384, 32768, 65536, 130048])
+        self.assertEqual(prism['context_decode_tokens'], 64)
 
-        row = lambda d, p: {
+        row = lambda d, p, cd: {
             'c1_decode': d, 'ttft_short_s': 0.4,
-            'prefills': {'4096': {'timings': {'prompt_per_second': p}}},
+            'prefills': {'4096': {'timings': {'prompt_per_second': p, 'predicted_per_second': cd}}},
             'memory': {'full_benchmark_headroom_passed': True},
         }
         verdict, reason, _ = judge_gguf_screen(
-            row(50, 1000), row(56, 1010), row(50, 1000), (4096,), context_size=131072,
+            row(50, 1000, 40), row(50, 1010, 44), row(50, 1000, 40), (4096,), context_size=131072,
         )
         self.assertEqual(verdict, 'improved')
         self.assertIn('128K GGUF screen', reason)
+        self.assertIn('4K decode', reason)
+
+        from benchmark_card import gguf_tables
+        arm = {
+            'label': 'control', 'ok': True, 'samples': [], 'short_samples': [],
+            'prefills': {'4096': {'samples': [{'ttft_s': 1.2, 'timings': {
+                'prompt_n': 4096, 'cache_n': 0, 'prompt_per_second': 1000.0,
+                'predicted_n': 64, 'predicted_per_second': 42.5,
+            }}]}},
+        }
+        sections = {s['title']: s for s in gguf_tables([arm])}
+        self.assertEqual(sections['Decode']['rows'][0]['label'], '4,096 tokens')
+        self.assertEqual(sections['Decode']['rows'][0]['values'], [42.5])
+        self.assertEqual(sections['Prefill']['rows'][0]['values'], [1000.0])
 
 
 if __name__ == '__main__':

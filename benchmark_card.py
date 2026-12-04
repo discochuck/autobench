@@ -56,7 +56,7 @@ def gguf_tables(ledger):
                 if not n or timing.get('cache_n') != 0:
                     continue
                 values = {'Time to first token':probe.get('ttft_s')}
-                if kind == 'decode' and timing.get('predicted_n', 0) > 1:
+                if timing.get('predicted_n', 0) > 1:
                     values['Decode'] = timing.get('predicted_per_second')
                 if kind == 'prefill':
                     values['Prefill'] = timing.get('prompt_per_second')

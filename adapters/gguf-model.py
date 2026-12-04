@@ -278,15 +278,16 @@ def run(job, output):
     else:
         prefill_lengths = (512, 2048) if short else (4096, 8192)
     decode_tokens = 48 if short else 192
+    context_decode_tokens = int(profile.get('context_decode_tokens', 1))
     power = bench.power()
 
-    def stream(tokens, count, watch, trace=False):
-        if count != 1 and not trace:
+    def stream(tokens, count, watch, trace=False, ignore_eos=False):
+        if count != 1 and not trace and not ignore_eos:
             return decode(tokens, count, watch)
-        # A one-token prefill probe may choose EOS before printing text.
+        # A prefill or context-ladder probe may choose EOS before completing its token budget.
         payload = {'prompt': tokens, 'n_predict': count, 'temperature': 0, 'stream': True,
-                   'cache_prompt': False, 'ignore_eos': count == 1}
-        if count == 1:
+                   'cache_prompt': False, 'ignore_eos': count == 1 or ignore_eos}
+        if count == 1 or ignore_eos:
             payload['return_tokens'] = True
         start = time.monotonic()
         first_token = None
@@ -468,7 +469,10 @@ def run(job, output):
                 def prefill_set(tokens=tokens, n_tok=n_tok, reps=reps, do_warmup=do_warmup):
                     if do_warmup:
                         stream(tokens, 1, self.watch)
-                    probes = [stream(tokens, 1, self.watch) for _ in range(reps)]
+                    probes = [
+                        stream(tokens, context_decode_tokens, self.watch, ignore_eos=True)
+                        for _ in range(reps)
+                    ]
                     if any(row['timings']['prompt_n'] != n_tok
                            or row['timings'].get('cache_n', 0) for row in probes):
                         raise RuntimeError(f'Unexpected prompt length or cache reuse in {n_tok}-token prefill')
@@ -477,9 +481,17 @@ def run(job, output):
                 period = phase(f'prefill-{length}', prefill_set)
                 periods.append(period)
                 probes = period['rows']
-                prefills[length] = {'samples': probes, 'timings': {
+                summary_timings = {
                     'prompt_per_second': statistics.median(row['timings']['prompt_per_second'] for row in probes),
-                }}
+                }
+                decode_rates = [
+                    row['timings']['predicted_per_second']
+                    for row in probes
+                    if row['timings'].get('predicted_n', 0) > 1 and row['timings'].get('predicted_per_second')
+                ]
+                if decode_rates:
+                    summary_timings['predicted_per_second'] = statistics.median(decode_rates)
+                prefills[length] = {'samples': probes, 'timings': summary_timings}
             memory = self.watch.summary(memory_start)
             for period in periods:
                 sample = period['memory']
@@ -587,6 +599,16 @@ def run(job, output):
                lambda row, length=length: row['prefills'][str(length)]['timings']['prompt_per_second'])
               for length in prefill_lengths],
         ]
+        if context_decode_tokens > 1:
+            for length in prefill_lengths:
+                key = str(length)
+                if all('predicted_per_second' in row['prefills'][key]['timings']
+                       for row in (before, candidate, after)):
+                    name = f'{length // 1024}K decode (tok/s)' if length >= 1024 else f'{length}-token decode (tok/s)'
+                    measured.append((
+                        name,
+                        lambda row, key=key: row['prefills'][key]['timings']['predicted_per_second'],
+                    ))
         for label, extract in measured:
             metrics[label] = {'baseline': round((extract(before) + extract(after)) / 2, 3),
                               'matched': round(extract(candidate), 3)}

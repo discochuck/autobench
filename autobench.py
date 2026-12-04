@@ -370,7 +370,11 @@ def observe(db, key, releases, config):
                         (job_id,),
                     ).fetchall():
                         old_job = json.loads(old_payload)
-                        if (old_job.get('source') == key
+                        old_is_baseline = (
+                            old_job.get('release', {}).get('revision')
+                            == old_job.get('profile', {}).get('baseline', {}).get('revision')
+                        )
+                        if (not old_is_baseline and old_job.get('source') == key
                                 and old_job.get('profile', {}).get('command') == profile.get('command')):
                             db.execute("UPDATE jobs SET state='cancelled', updated=? WHERE id=?",
                                        (time.time(), old_id))
@@ -1086,7 +1090,14 @@ def cmd_enqueue(db, config, args):
         (src, ident, json.loads(payload)) for src, ident, payload in rows
         if re.fullmatch(profile['source'], src)
     ]
-    if args.revision:
+    if getattr(args, 'baseline', False):
+        if not source_key:
+            raise SystemExit('Profile lacks a concrete watch key for baseline repeats')
+        key = source_key
+        rev = profile['baseline']['revision']
+        release = {'revision': rev, 'label': args.label or f'baseline-{rev[:8]}'}
+        identity = digest([release['revision'], release['label']])
+    elif args.revision:
         if not SHA.fullmatch(args.revision):
             raise SystemExit('Revision must be a full 40-character SHA')
         chosen = next((r for r in matching_releases if r[2].get('revision') == args.revision), None)
@@ -1142,8 +1153,9 @@ def main():
 
     p_enqueue = sub.add_parser('enqueue', help='Queue a job for a runnable profile')
     p_enqueue.add_argument('profile', help='Substring matching a runnable profile')
+    p_enqueue.add_argument('--baseline', action='store_true', help='Queue a pinned baseline repeatability run')
     p_enqueue.add_argument('--revision', help='Explicit 40-char commit SHA (defaults to latest observed)')
-    p_enqueue.add_argument('--label', help='Optional label when supplying an unobserved revision')
+    p_enqueue.add_argument('--label', help='Optional label when supplying a baseline or unobserved revision')
 
     p_releases = sub.add_parser('releases', help='List observed upstream releases')
     p_releases.add_argument('--source', help='Filter by source substring')

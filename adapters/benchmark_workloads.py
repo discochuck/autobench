@@ -132,15 +132,23 @@ def judge_gguf_screen(before, candidate, after, prefill_lengths, *,
         ('ttft', candidate['ttft_short_s'], before['ttft_short_s'], after['ttft_short_s'], 'lower', 0.10, 0.10),
     ]
     for length in prefill_lengths:
-        label = f'{length // 1024}K prefill' if length >= 1024 else f'{length}-tok prefill'
+        prefix = f'{length // 1024}K' if length >= 1024 else f'{length}-tok'
         key = str(length)
         comparisons.append((
-            label,
+            f'{prefix} prefill',
             candidate['prefills'][key]['timings']['prompt_per_second'],
             before['prefills'][key]['timings']['prompt_per_second'],
             after['prefills'][key]['timings']['prompt_per_second'],
             'higher', 0.05, 0.03,
         ))
+        if all(r['prefills'][key]['timings'].get('predicted_per_second') for r in (before, candidate, after)):
+            comparisons.append((
+                f'{prefix} decode',
+                candidate['prefills'][key]['timings']['predicted_per_second'],
+                before['prefills'][key]['timings']['predicted_per_second'],
+                after['prefills'][key]['timings']['predicted_per_second'],
+                'higher', 0.05, 0.03,
+            ))
     cand_headroom = candidate.get('memory', {}).get('full_benchmark_headroom_passed', True)
     ctrl_headroom = all(r.get('memory', {}).get('full_benchmark_headroom_passed', True) for r in (before, after))
     headroom_regressed = ctrl_headroom and not cand_headroom
