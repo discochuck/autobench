@@ -41,13 +41,24 @@ def build_image(revision, profile, output, repo):
         subprocess.run(['git', '-C', str(source), 'archive', 'FETCH_HEAD'], stdout=archive, check=True)
     toolchain = profile['builder_image']
     base = profile['baseline']['image']
-    for image in (toolchain, base):
-        if not re.fullmatch(r'sha256:[a-f0-9]{64}', image):
+    temp_tags = []
+    def pin_local_tag(image_id, role):
+        if not re.fullmatch(r'sha256:[a-f0-9]{64}', image_id):
             raise ValueError('All build images must be pinned by image ID')
-        image_info(image)
-    (context / '.dockerignore').write_text('*\n!Dockerfile\n!source.tar\n')
-    jobs = int(profile.get('build_jobs') or max(2, min(8, (os.cpu_count() or 4) // 2)))
-    (context / 'Dockerfile').write_text(f'''FROM {toolchain} AS builder
+        info = image_info(image_id)
+        if info['Id'] != image_id:
+            raise ValueError(f'Image ID mismatch for {role}')
+        tag = f'autobench-pin-{role}:{image_id.split(":")[1][:12]}'
+        subprocess.run(['docker', 'tag', image_id, tag], check=True)
+        temp_tags.append(tag)
+        return tag
+
+    try:
+        toolchain_ref = pin_local_tag(toolchain, 'builder')
+        base_ref = pin_local_tag(base, 'base')
+        (context / '.dockerignore').write_text('*\n!Dockerfile\n!source.tar\n')
+        jobs = int(profile.get('build_jobs') or max(2, min(8, (os.cpu_count() or 4) // 2)))
+        (context / 'Dockerfile').write_text(f'''FROM {toolchain_ref} AS builder
 USER root
 ADD source.tar /src/
 RUN --mount=type=cache,id=autobench-llama-ccache,target=/ccache \\
@@ -62,17 +73,21 @@ RUN --mount=type=cache,id=autobench-llama-ccache,target=/ccache \\
       -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF \\
       -DCMAKE_BUILD_RPATH=/app -DCMAKE_INSTALL_RPATH=/app \\
     && cmake --build /build --target llama-server -j {jobs}
-FROM {base}
+FROM {base_ref}
 RUN rm -f /app/libggml* /app/libllama* /app/libmtmd* /app/llama-server
 COPY --from=builder /build/bin/ /app/
 LABEL org.opencontainers.image.revision="{revision}"
 LABEL autobench.temporary="true"
 ''')
-    iid = output / 'candidate-image.txt'
-    subprocess.run(['docker', 'build', '--network=none', '--pull=false', '--iidfile', str(iid),
-                    str(context)], check=True, timeout=5400,
-                   env=dict(os.environ, DOCKER_BUILDKIT='1'))
-    return pinned_image(iid.read_text().strip(), revision)
+        iid = output / 'candidate-image.txt'
+        subprocess.run(['docker', 'build', '--network=none', '--pull=false', '--iidfile', str(iid),
+                        str(context)], check=True, timeout=5400,
+                       env=dict(os.environ, DOCKER_BUILDKIT='1'))
+        return pinned_image(iid.read_text().strip(), revision)
+    finally:
+        for tag in temp_tags:
+            subprocess.run(['docker', 'rmi', tag], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, check=False)
 
 
 def prepare(job, output):
