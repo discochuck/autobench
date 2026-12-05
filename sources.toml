@@ -60,7 +60,7 @@ freeze_attempt = true
 context_size = 131072
 prefill_lengths = [4096, 8192, 16384, 32768, 65536, 130048]
 context_decode_tokens = 64
-engine_flags = ['--chunk', '16']
+engine_flags = ['--chunk', '512', '--vram-reserve-mib', '1024']
 prepare = ['/home/uv/models/amd-llm/inference-optimisation/20261119-maya-xs/.venv/bin/python', 'adapters/strata-engine.py', 'prepare']
 command = ['/home/uv/models/amd-llm/inference-optimisation/20261119-maya-xs/.venv/bin/python', 'adapters/strata-engine.py', 'run']
 
