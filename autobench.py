@@ -1203,6 +1203,32 @@ def _metric_number(value):
     return None
 
 
+def cmd_export_recipe(db, state, args):
+    job_id, = resolve_job_ids(db, [args.job])
+    _, summary = latest_run_summary(state, job_id)
+    if not summary:
+        raise SystemExit(f'No completed summary.json found for {job_id[:8]}')
+    job = summary.get('job', {})
+    profile = job.get('profile', {})
+    result = summary.get('result') or {}
+    recipe = {
+        'schema': 'autobench.recipe.v1',
+        'job_id': job_id,
+        'source': job.get('source'),
+        'release': job.get('release', {}).get('label'),
+        'revision': job.get('release', {}).get('revision'),
+        'baseline_revision': (profile.get('baseline') or {}).get('revision'),
+        'backend': profile.get('backend', 'rocm'),
+        'context_size': profile.get('context_size'),
+        'gpu_layers': profile.get('gpu_layers'),
+        'engine_flags': profile.get('engine_flags') or profile.get('default_engine_flags') or [],
+        'host': {k: summary.get('host', {}).get(k) for k in ('system', 'release', 'machine')},
+        'verdict': summary.get('status'),
+        'metrics': result.get('metrics', {}),
+    }
+    print(json.dumps(recipe, indent=2))
+
+
 def cmd_compare(db, state, args):
     id_a, id_b = resolve_job_ids(db, [args.job_a, args.job_b])
     _, sum_a = latest_run_summary(state, id_a)
@@ -1405,6 +1431,9 @@ def main():
     p_cmp.add_argument('job_a', help='First job ID or unique prefix')
     p_cmp.add_argument('job_b', help='Second job ID or unique prefix')
 
+    p_exp = sub.add_parser('export-recipe', help='Export a hardware-tagged JSON recipe for a completed job')
+    p_exp.add_argument('job', help='Job ID or unique prefix')
+
     p_logs = sub.add_parser('logs', help='Show worker.log for a job by ID or unique prefix')
     p_logs.add_argument('job', help='Job ID or unique prefix')
     p_logs.add_argument('--tail', type=int, default=80, help='Number of trailing lines (0 for all)')
@@ -1498,6 +1527,8 @@ def main():
             cmd_show(db, state, args)
         elif args.action == 'compare':
             cmd_compare(db, state, args)
+        elif args.action == 'export-recipe':
+            cmd_export_recipe(db, state, args)
         elif args.action == 'logs':
             cmd_logs(db, state, args)
         elif args.action == 'install-systemd':

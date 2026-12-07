@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Generic OpenAI-compatible HTTP benchmark adapter (Ollama, vLLM, SGLang, LM Studio, Strata)."""
+
+import json
+import os
+from pathlib import Path
+import statistics
+import sys
+import time
+from urllib.request import Request, urlopen
+
+
+def probe_once(endpoint, model, prompt, max_tokens, api_key=None, timeout=120):
+    payload = {
+        'model': model,
+        'messages': [{'role': 'user', 'content': prompt}],
+        'max_tokens': max_tokens,
+        'temperature': 0.0,
+        'stream': True,
+    }
+    headers = {'Content-Type': 'application/json', 'User-Agent': 'autobench-openai-http/1'}
+    if api_key:
+        headers['Authorization'] = f'Bearer {api_key}'
+    req = Request(endpoint.rstrip('/') + '/v1/chat/completions',
+                  data=json.dumps(payload).encode(), headers=headers)
+    t0 = time.monotonic()
+    first_token_at = None
+    chunks = 0
+    usage = {}
+    with urlopen(req, timeout=timeout) as resp:
+        for raw_line in resp:
+            line = raw_line.decode('utf-8', errors='replace').strip()
+            if not line.startswith('data:'):
+                continue
+            body = line[5:].strip()
+            if body == '[DONE]':
+                break
+            try:
+                event = json.loads(body)
+            except ValueError:
+                continue
+            if event.get('usage'):
+                usage = event['usage']
+            choices = event.get('choices') or []
+            if choices and (choices[0].get('delta') or {}).get('content'):
+                if first_token_at is None:
+                    first_token_at = time.monotonic()
+                chunks += 1
+    elapsed = time.monotonic() - t0
+    ttft = (first_token_at - t0) if first_token_at is not None else elapsed
+    tokens = usage.get('completion_tokens') or max(chunks, 1)
+    decode_s = max(elapsed - ttft, 1e-6)
+    return {
+        'ttft_s': round(ttft, 4),
+        'elapsed_s': round(elapsed, 4),
+        'tokens': tokens,
+        'decode_tok_s': round(tokens / decode_s, 2),
+    }
+
+
+def main():
+    if len(sys.argv) < 3:
+        raise SystemExit('Usage: openai-http.py <job.json> <attempt_dir>')
+    job = json.loads(Path(sys.argv[1]).read_text())
+    out_dir = Path(sys.argv[2])
+    profile = job.get('profile', {})
+    endpoint = profile.get('endpoint') or os.environ.get('AUTOBENCH_OPENAI_ENDPOINT', 'http://127.0.0.1:8080')
+    model = profile.get('model') or os.environ.get('AUTOBENCH_OPENAI_MODEL', 'default')
+    api_key = os.environ.get('AUTOBENCH_OPENAI_API_KEY')
+    repeats = int(profile.get('repeats', 3))
+    max_tokens = int(profile.get('max_tokens', 128))
+    prompt = profile.get('prompt', 'Write a concise Python function that merges overlapping intervals.')
+
+    samples = [probe_once(endpoint, model, prompt, max_tokens, api_key=api_key) for _ in range(repeats)]
+    med_decode = round(statistics.median(s['decode_tok_s'] for s in samples), 2)
+    med_ttft = round(statistics.median(s['ttft_s'] for s in samples), 4)
+    result = {
+        'verdict': 'inconclusive',
+        'reason': f'OpenAI HTTP screen ({repeats}x) against {endpoint} ({model}): {med_decode} tok/s, TTFT {med_ttft}s.',
+        'samples': samples,
+        'metrics': {
+            'Decode (tok/s)': {'matched': med_decode},
+            'TTFT (s)': {'matched': med_ttft},
+        },
+    }
+    (out_dir / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
+
+
+if __name__ == '__main__':
+    main()

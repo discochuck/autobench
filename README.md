@@ -4,6 +4,13 @@ Zero-dependency (Python 3.11+ stdlib only) upstream release watcher, pinned GGUF
 
 ![Sample Autobench Infographic](assets/sample-benchmark.png)
 
+## Install
+
+```sh
+uv tool install git+https://github.com/<your-org>/autobench.git
+# or: pipx install git+https://github.com/<your-org>/autobench.git
+```
+
 ## Quickstart (60 seconds)
 
 ```sh
@@ -24,6 +31,7 @@ python3 autobench.py work [--gpu 0]
 python3 autobench.py status [--state queued|failed|...] [--source SUBSTR] [--all]
 python3 autobench.py show <job-id-prefix>
 python3 autobench.py compare <job-a-prefix> <job-b-prefix>
+python3 autobench.py export-recipe <job-id-prefix>
 python3 autobench.py logs <job-id-prefix> [--tail 80] [-f]
 python3 autobench.py cancel <job-id-prefix...>
 python3 autobench.py retry <job-id-prefix...>
