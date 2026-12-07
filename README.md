@@ -1,29 +1,53 @@
 # autobench
 
-Zero-dependency (Python 3.11+ stdlib only) upstream release watcher, pinned GGUF/engine benchmark queue, and offline infographic generator.
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+![Dependencies: Zero](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen)
+
+**Stop guessing whether the latest `llama.cpp`, Strata, or GGUF release is actually faster—or silently regressed at 32K–128K context.**
+Autobench watches GitHub releases and Hugging Face repos, pins every candidate to a 40-char commit SHA and upstream SHA-256, runs matched baseline-vs-candidate A/B screens, and outputs shareable offline PNG infographics and JSON recipes.
 
 ![Sample Autobench Infographic](assets/sample-benchmark.png)
+
+## Supported Engines & Backends
+
+| Component | Supported Out of the Box |
+| --- | --- |
+| **Engines** | `llama.cpp`, `prismml-eng/llama.cpp`, `opensensenova/llama.cpp`, `Strata`, `RustingStrata`, `Project Maya`, plus any **OpenAI-compatible `/v1/chat/completions`** server (Ollama, vLLM, SGLang, LM Studio, `local-studio`) |
+| **Backends** | `rocm`, `cuda`, `vulkan`, `metal` (`harness/backends.py`) |
+| **Tracking Modes** | `release` (default), `minor`, `major`, `commits` |
+| **GPU Execution** | Standalone (`use_labflow = false`) or queued via [Labflow](https://github.com/discochuck/labflow) with single- or multi-GPU (`--gpu`) support |
 
 ## Install
 
 ```sh
-uv tool install git+https://github.com/<your-org>/autobench.git
-# or: pipx install git+https://github.com/<your-org>/autobench.git
+uv tool install git+https://github.com/discochuck/autobench.git
+# or: pipx install git+https://github.com/discochuck/autobench.git
 ```
 
 ## Quickstart (60 seconds)
 
 ```sh
 cp sources.example.toml sources.toml
-python3 autobench.py validate
-python3 autobench.py inventory
+python3 autobench.py --config sources.toml validate
 python3 autobench.py profiles
 python3 autobench.py status
 ```
 
-## Core Workflow
+Example `autobench compare` output:
 
-Autobench discovers local GitHub and Hugging Face provenance, polls upstreams for new releases/commits, pins every candidate to a 40-char commit SHA and upstream SHA-256, and dispatches matched baseline-vs-candidate benchmarks through [Labflow](https://github.com/labflow).
+```text
+A: 2a80faf9 (improved)  vs  B: 17144183 (improved)
+
+METRIC                                     JOB A           JOB B       DELTA
+----------------------------------------------------------------------------
+Decode 32K (tok/s)                          41.0            45.6      +11.2%
+Decode 4K (tok/s)                           64.2            70.2       +9.4%
+Prefill 4K (tok/s)                          1040            1136       +9.2%
+TTFT 4K (s)                                 0.42            0.39       -7.1%
+```
+
+## Core Commands
 
 ```sh
 python3 autobench.py poll
@@ -42,34 +66,18 @@ python3 autobench.py install-systemd [--dir ~/.config/systemd/user]
 
 ## Configuration (`sources.toml`)
 
-See [sources.example.toml](sources.example.toml) for a complete template. Key profile options:
+See [sources.example.toml](sources.example.toml) for the full template. Set `[default_model]` once to define the GGUF tested across all engine profiles, and set `GH_TOKEN` / `HF_TOKEN` if your watched repos require auth.
 
-- `watch`: GitHub (`github.com/owner/repo`) or Hugging Face (`huggingface.co/owner/repo`) source.
-- `track`: `"release"` (default — every stable release), `"minor"` (major/minor bumps only), `"major"` (major bumps only), or `"commits"` (branch HEAD).
-- `gpu`: Optional GPU slot/index forwarded to `labflow run --gpu <id>` and matched by `autobench.py work --gpu <id>`.
-- `backend`: `"rocm"` (default), `"cuda"`, `"vulkan"`, or `"metal"` (see `harness/backends.py`).
-- `use_labflow`: `"auto"` (default — uses `labflow` if on `PATH`, otherwise runs standalone), `true`, or `false`.
-- `timeout_seconds` / `prepare_timeout_seconds`: Per-job execution and staging timeouts (defaults: 4h / 1h).
-- `model_file` & `max_model_bytes`: Enables resumable HTTP Range GGUF staging with SHA-256 verification, local weight symlink deduplication, hash caching, and LRU garbage collection.
+## Infographics, Local Wiki & Contributing
 
-Set `GH_TOKEN` and/or `HF_TOKEN` if your watched repos require authentication.
-
-## Benchmark Infographics & Local Wiki
-
-Every completed attempt writes `REPORT.md`, `summary.json`, `benchmark-metrics.json`, and an offline SVG/PNG infographic (`benchmark.png`, via `rsvg-convert`). Rebuild any card standalone with:
-
-```sh
-python3 benchmark_card.py /path/to/benchmark-metrics.json
-```
-
-Build the static local wiki into `.autobench/wiki/index.html` with:
-
-```sh
-python3 wiki/build.py
-```
+- Every completed run writes `REPORT.md`, `summary.json`, `benchmark-metrics.json`, and `benchmark.png` (offline via `rsvg-convert`). Rebuild any card with `python3 benchmark_card.py /path/to/benchmark-metrics.json`.
+- Build the static local wiki into `.autobench/wiki/index.html` with `python3 wiki/build.py`.
+- Want to add a new engine or model source? See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Testing
 
 ```sh
 python3 -m unittest -v
 ```
+
+Licensed under [MIT](LICENSE).
