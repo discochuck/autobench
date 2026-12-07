@@ -1,4 +1,5 @@
-# Example autobench configuration. Copy to sources.toml and customize paths/pins.
+# Default Autobench configuration.
+# Copy to sources.toml and set [default_model] to the local GGUF you want to benchmark across engines.
 
 roots = ["~/Projects", "~/models"]
 hf_cache = "~/.cache/huggingface/hub"
@@ -8,21 +9,105 @@ poll_unprofiled = false
 latest_only = true
 poll_workers = 4
 
+# Single place to define the default GGUF used by all engine profiles below.
+# Override per-profile by setting `fixture` and `baseline.model_sha256`.
+[default_model]
+# fixture = "~/models/your-default-model.gguf"
+# sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
 [channels]
 "github.com/ggml-org/llama.cpp" = "stable_git_tag"
+"github.com/prismml-eng/llama.cpp" = "stable_git_tag"
+"github.com/opensensenova/llama.cpp" = "git_branch"
+"github.com/niko1221/strata" = "stable_git_tag"
+"github.com/rustingstudio/rustingstrata" = "stable_git_tag"
+"github.com/mw00/project-maya" = "stable_git_tag"
 
-[defaults.gguf_screen]
-command = ["python3", "adapters/gguf-model.py"]
-gpu_layers = 999
-context = 12288
+[defaults.llama_engine]
+backend = "rocm"
+gpu_layers = 99
+context_size = 131072
 timeout_seconds = 7200
 prepare_timeout_seconds = 1800
+image = "rocm/llama.cpp:latest"
+prepare = ["python3", "adapters/llama-engine.py"]
+command = ["python3", "adapters/gguf-model.py", "run"]
+
+[defaults.prism_engine]
+backend = "rocm"
+gpu_layers = 99
+context_size = 131072
+timeout_seconds = 7200
+prepare_timeout_seconds = 1800
+image = "rocm/llama.cpp:latest"
+default_engine_flags = ["--flash-attn", "on", "--cache-type-k", "q4_0", "--cache-type-v", "q4_0"]
+prepare = ["python3", "adapters/prism-engine.py"]
+command = ["python3", "adapters/gguf-model.py", "run"]
+
+[defaults.strata_engine]
+backend = "rocm"
+context_size = 131072
+timeout_seconds = 7200
+prepare_timeout_seconds = 1800
+prepare = ["python3", "adapters/strata-engine.py", "prepare"]
+command = ["python3", "adapters/strata-engine.py", "run"]
+
+[defaults.rustingstrata_engine]
+backend = "rocm"
+context_size = 131072
+timeout_seconds = 7200
+prepare_timeout_seconds = 1800
+prepare = ["python3", "adapters/rustingstrata-engine.py", "prepare"]
+command = ["python3", "adapters/rustingstrata-engine.py", "run"]
+
+[defaults.maya_engine]
+backend = "rocm"
+context_size = 131072
+timeout_seconds = 7200
+prepare_timeout_seconds = 1800
+prepare = ["python3", "adapters/maya-prepare.py"]
+command = ["python3", "adapters/maya-screen.py"]
 
 [[profiles]]
-template = "gguf_screen"
-watch = "huggingface.co/example-org/example-model-GGUF"
-model_file = 'example-model\.Q4_K_M\.gguf'
-max_model_bytes = 20000000000
-image = "rocm/llama.cpp:latest"
+template = "llama_engine"
+watch = "github.com/ggml-org/llama.cpp"
+track = "release"
+baseline = { revision = "b1b770d90d94cad9e9ea5b993bdbc383a522fb28" }
+workload = "llama.cpp engine A/B screen"
+
+[[profiles]]
+template = "prism_engine"
+watch = "github.com/prismml-eng/llama.cpp"
+track = "release"
+tag_pattern = 'prism-b[0-9]+-[a-f0-9]{7}'
+baseline = { revision = "e8fd209c975c80aa7fb36a8423571ff3b1b7e955" }
+workload = "Prism llama.cpp release A/B screen"
+
+[[profiles]]
+template = "llama_engine"
+watch = "github.com/opensensenova/llama.cpp"
+track = "commits"
+branch = "master"
+baseline = { revision = "24ea7bb78410e0f0f7bbb362e37c60cd9ecfc761" }
+workload = "OpenSenseNova llama.cpp fork A/B screen"
+
+[[profiles]]
+template = "strata_engine"
+watch = "github.com/niko1221/strata"
+track = "release"
+baseline = { revision = "4560d03793482ef367294cfbd86a4df8d5679e72" }
+workload = "Strata 4K-128K A/B screen"
+
+[[profiles]]
+template = "rustingstrata_engine"
+watch = "github.com/rustingstudio/rustingstrata"
+track = "release"
+baseline = { revision = "520799448cf3290624ddbd459a11b4965a1bc905" }
+workload = "RustingStrata 4K-128K A/B screen"
+
+[[profiles]]
+template = "maya_engine"
+watch = "github.com/mw00/project-maya"
+track = "release"
 baseline = { revision = "0123456789abcdef0123456789abcdef01234567" }
-workload = "12K-context ROCm decode/prefill screen"
+workload = "Project Maya compatibility screen"

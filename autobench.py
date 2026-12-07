@@ -102,6 +102,7 @@ def load_config(path):
     path = Path(path).expanduser().resolve()
     config = tomllib.loads(path.read_text())
     defaults = config.get('defaults', {})
+    default_model = config.get('default_model', {})
     base_dir = path.parent
     expanded = []
     for raw in config.get('profiles', []):
@@ -111,6 +112,12 @@ def load_config(path):
                 raise ValueError(f'Unknown profile template {template!r}')
             profile.update(defaults[template])
         profile.update({k: v for k, v in raw.items() if k != 'template'})
+        if default_model and not profile.get('model_file'):
+            if 'fixture' not in profile and default_model.get('fixture'):
+                profile['fixture'] = default_model['fixture']
+            if isinstance(profile.get('baseline'), dict) and default_model.get('sha256'):
+                profile['baseline'] = dict(profile['baseline'])
+                profile['baseline'].setdefault('model_sha256', default_model['sha256'])
         if 'source' not in profile and profile.get('watch'):
             profile['source'] = re.escape(profile['watch'])
         for field in ('prepare', 'command'):
