@@ -1,0 +1,8 @@
+[Unit]
+Description=Discover updates to previously used upstreams
+
+[Service]
+Type=oneshot
+TimeoutStartSec=8min
+WorkingDirectory=%h/.t3/projects/autobench
+ExecStart=/usr/bin/python3 autobench.py poll

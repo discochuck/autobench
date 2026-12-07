@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep the local Autobench wiki current
+
+[Timer]
+OnStartupSec=1min
+OnUnitActiveSec=15min
+AccuracySec=1min
+Unit=autobench-wiki.service
+
+[Install]
+WantedBy=timers.target

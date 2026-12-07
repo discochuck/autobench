@@ -1,0 +1,7 @@
+[Unit]
+Description=Refresh the local Autobench wiki
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.t3/projects/autobench
+ExecStart=/usr/bin/python3 wiki/build.py
