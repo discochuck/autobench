@@ -28,7 +28,7 @@ pack = fixture / 'maya-hy4'
 tokenizer = Tokenizer.from_dir(pack / 'tokenizer')
 template = ChatTemplate(pack / 'tokenizer/chat_template.jinja')
 image = profile['image']
-router = 'omarchy-amd-llm-server-1'
+router = os.environ.get('AUTOBENCH_ROUTER_CONTAINER', '')
 running = subprocess.check_output(['docker', 'inspect', '--format', '{{.State.Running}}', router],
                                   text=True, timeout=30)
 if running.strip() == 'true':

@@ -19,7 +19,7 @@ from .gguf_info import inventory
 
 ROOT = Path(__file__).resolve().parent
 MODEL_ROOT = ROOT.parents[1]
-CONTAINER = 'omarchy-amd-llm-server-1'
+CONTAINER = os.environ.get('AUTOBENCH_ROUTER_CONTAINER', '')
 AUX = 'inference-4b-hillclimb-sensor'
 CANDIDATE = 'inference-4b-hillclimb-candidate'
 BASE = 'http://127.0.0.1:8082'

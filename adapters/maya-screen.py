@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parent
 def run(job, output):
     if not os.environ.get('LABFLOW_JOB'):
         raise RuntimeError('Maya comparisons require a Labflow reservation')
-    router = 'omarchy-amd-llm-server-1'
+    router = os.environ.get('AUTOBENCH_ROUTER_CONTAINER', '')
     running = subprocess.check_output(
         ['docker', 'inspect', '--format', '{{.State.Running}}', router], text=True, timeout=30)
     if running.strip() == 'true':

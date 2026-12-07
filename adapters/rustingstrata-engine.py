@@ -21,7 +21,7 @@ from harness import bench_prompts, rocm_gguf
 
 REPO = 'RustingStudio/RustingStrata'
 ASSET = 'rustingstrata-linux-x86_64'
-ROUTER = 'omarchy-amd-llm-server-1'
+ROUTER = os.environ.get('AUTOBENCH_ROUTER_CONTAINER', '')
 
 
 def checked_file(path, expected):

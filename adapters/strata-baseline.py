@@ -42,7 +42,7 @@ if len(device['gpus']) != 1 or 'RX 9070 XT' not in device['gpus'][0]['name']:
     raise RuntimeError('Strata benchmark requires the RX 9070 XT')
 Path('device-selected.json').write_text(json.dumps(device, indent=2))
 
-router = 'omarchy-amd-llm-server-1'
+router = os.environ.get('AUTOBENCH_ROUTER_CONTAINER', '')
 running = subprocess.check_output(
     ['docker', 'inspect', '--format', '{{.State.Running}}', router], text=True, timeout=30)
 if running.strip() == 'true':

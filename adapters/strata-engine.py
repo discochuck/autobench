@@ -24,7 +24,7 @@ from benchmark_workloads import judge_gguf_screen
 from harness import bench_prompts
 
 REPO_ROOT = 'https://github.com/Niko1221/Strata'
-ROUTER = 'omarchy-amd-llm-server-1'
+ROUTER = os.environ.get('AUTOBENCH_ROUTER_CONTAINER', '')
 POWERSHELL = '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
 
 
