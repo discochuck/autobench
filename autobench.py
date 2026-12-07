@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import tomllib
+import uuid
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
@@ -48,9 +49,39 @@ def digest(value):
 
 
 def write(path, value):
-    temp = path.with_suffix(path.suffix + '.tmp')
+    path = Path(path)
+    temp = path.with_name(f'{path.name}.{uuid.uuid4().hex}.tmp')
     temp.write_text(json.dumps(value, indent=2) + '\n')
     temp.replace(path)
+
+
+def _cached_file_sha256(state, path):
+    """Return SHA-256 for path, reusing state/hash-cache.json when (size, mtime_ns) match."""
+    resolved = Path(path).resolve(strict=True)
+    stat = resolved.stat()
+    cache_path = Path(state) / 'hash-cache.json'
+    cache = {}
+    if cache_path.is_file():
+        try:
+            loaded = json.loads(cache_path.read_text())
+            if isinstance(loaded, dict):
+                cache = loaded
+        except (OSError, ValueError):
+            cache = {}
+    key = str(resolved)
+    entry = cache.get(key)
+    if (isinstance(entry, dict) and entry.get('size') == stat.st_size
+            and entry.get('mtime_ns') == stat.st_mtime_ns
+            and isinstance(entry.get('sha256'), str)):
+        return entry['sha256']
+    with resolved.open('rb') as handle:
+        digest_hex = hashlib.file_digest(handle, 'sha256').hexdigest()
+    cache[key] = {'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns, 'sha256': digest_hex}
+    try:
+        write(cache_path, cache)
+    except OSError:
+        pass
+    return digest_hex
 
 
 def _resolve_argv(argv, base_dir):
@@ -129,6 +160,9 @@ def validate_config(config):
         if fixture := profile.get('fixture'):
             if not Path(fixture).expanduser().exists():
                 errors.append(f'{label}: fixture missing: {fixture}')
+        if backend := profile.get('backend'):
+            if str(backend).lower() not in {'rocm', 'cuda', 'vulkan', 'metal'}:
+                errors.append(f'{label}: unsupported backend {backend!r}')
     return errors
 
 
@@ -334,6 +368,21 @@ def open_db(path):
     return db
 
 
+def _semver_matches_track(label, track):
+    if not track or track in {'release', 'commits'}:
+        return True
+    match = re.search(r'(?:^|[^0-9])v?(\d+)\.(\d+)(?:\.(\d+))?', str(label or ''))
+    if not match:
+        return True
+    minor = int(match.group(2))
+    patch = int(match.group(3) or 0)
+    if track == 'minor':
+        return patch == 0
+    if track == 'major':
+        return minor == 0 and patch == 0
+    return True
+
+
 def observe(db, key, releases, config):
     with db:
         first = not db.execute('SELECT 1 FROM releases WHERE source = ?', (key,)).fetchone()
@@ -348,6 +397,8 @@ def observe(db, key, releases, config):
                 continue
             for profile in config.get('profiles', []):
                 if not profile.get('command') or not re.fullmatch(profile['source'], key):
+                    continue
+                if not _semver_matches_track(release.get('label'), profile.get('track', 'release')):
                     continue
                 baseline = profile['baseline']
                 if release['revision'] == baseline['revision']:
@@ -403,6 +454,9 @@ def poll(db, config, inventory):
         sources[key] = {**source, 'host': host, 'repo': repo}
         if branch := profile.get('branch'):
             sources[key]['branch'] = branch
+        if profile.get('track') == 'commits' and host == 'github.com':
+            sources[key]['channel'] = 'git_branch'
+            sources[key].setdefault('branch', 'main')
         if pattern := profile.get('tag_pattern'):
             sources[key]['tag_pattern'] = pattern
         if files := profile.get('artifact_files'):
@@ -520,7 +574,7 @@ def poll(db, config, inventory):
     return errors
 
 
-def _find_local_weight(job, expected_size, checksum):
+def _find_local_weight(job, expected_size, checksum, state=None):
     """Reuse an already-present local GGUF with matching byte size and SHA-256."""
     candidates_paths = []
     local_pin = job.get('profile', {}).get('baseline', {}).get('local_path')
@@ -538,9 +592,13 @@ def _find_local_weight(job, expected_size, checksum):
             if resolved in seen or not resolved.is_file() or resolved.stat().st_size != expected_size:
                 continue
             seen.add(resolved)
-            with resolved.open('rb') as handle:
-                if hashlib.file_digest(handle, 'sha256').hexdigest() == checksum:
-                    return resolved
+            if state is not None:
+                actual = _cached_file_sha256(state, resolved)
+            else:
+                with resolved.open('rb') as handle:
+                    actual = hashlib.file_digest(handle, 'sha256').hexdigest()
+            if actual == checksum:
+                return resolved
         except OSError:
             continue
     return None
@@ -563,11 +621,15 @@ def stage_model(state, job):
     cache.mkdir(exist_ok=True)
     target = cache / (checksum + '.gguf')
     if target.exists():
-        with target.open('rb') as handle:
-            if hashlib.file_digest(handle, 'sha256').hexdigest() == checksum:
-                return str(target)
+        if _cached_file_sha256(state, target) == checksum:
+            if not target.is_symlink():
+                try:
+                    target.touch()
+                except OSError:
+                    pass
+            return str(target)
         target.unlink()
-    if existing := _find_local_weight(job, item['size'], checksum):
+    if existing := _find_local_weight(job, item['size'], checksum, state=state):
         target.symlink_to(existing)
         return str(target)
     limit = int(job['profile']['max_model_bytes'])
@@ -621,27 +683,61 @@ def stage_model(state, job):
     return str(target)
 
 
-def labflow_recovery_pending():
+def _gpu_key(gpu=None):
+    val = (str(gpu) if gpu is not None else '').strip()
+    return val or 'default'
+
+
+def _should_use_labflow(profile):
+    setting = profile.get('use_labflow', 'auto')
+    if isinstance(setting, bool):
+        return setting
+    return shutil.which('labflow') is not None
+
+
+def labflow_recovery_pending(gpu=None):
     directory = Path(os.environ.get('LABFLOW_STATE', str(Path.home() / '.local/state/labflow')))
-    return (directory / 'recovery.json').exists()
+    key = _gpu_key(gpu)
+    if key == 'default':
+        return (directory / 'recovery.json').exists()
+    safe = ''.join(c if c.isalnum() or c in ('-', '_', ',') else '_' for c in key)
+    return (directory / f'gpu-{safe}' / 'recovery.json').exists()
 
 
-def run_job(db, state):
+def run_job(db, state, gpu=None):
     # The lock spans the reservation and report. A crash is retried in a fresh directory.
-    with (state / 'worker.lock').open('a') as lock:
+    target_gpu = _gpu_key(gpu)
+    safe_gpu = ''.join(c if c.isalnum() or c in ('-', '_', ',') else '_' for c in target_gpu)
+    lock_file = state / ('worker.lock' if target_gpu == 'default' else f'worker-gpu-{safe_gpu}.lock')
+    with lock_file.open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        if labflow_recovery_pending():
+        # Reconcile any stale 'running' jobs for this GPU (holding lock_file proves no worker is active).
+        with db:
+            for stale_id, stale_payload in db.execute(
+                "SELECT id, payload FROM jobs WHERE state = 'running'"
+            ).fetchall():
+                if _gpu_key(json.loads(stale_payload).get('profile', {}).get('gpu')) == target_gpu:
+                    db.execute("UPDATE jobs SET state='failed', updated=? WHERE id=?", (time.time(), stale_id))
+        if labflow_recovery_pending(target_gpu):
             with db:
-                db.execute("UPDATE jobs SET state='deferred' WHERE state IN ('queued', 'running')")
+                for jid, raw_payload in db.execute(
+                    "SELECT id, payload FROM jobs WHERE state IN ('queued', 'running')"
+                ).fetchall():
+                    if _gpu_key(json.loads(raw_payload).get('profile', {}).get('gpu')) == target_gpu:
+                        db.execute("UPDATE jobs SET state='deferred' WHERE id=?", (jid,))
             print('Benchmark dispatch deferred while Labflow holds a recovery snapshot')
             return
-        row = db.execute(
-            "SELECT id, payload FROM jobs WHERE state IN ('queued', 'running', 'deferred') "
-            "ORDER BY updated LIMIT 1"
-        ).fetchone()
+        row = None
+        for candidate_id, candidate_payload in db.execute(
+            "SELECT id, payload FROM jobs WHERE state IN ('queued', 'deferred') "
+            "ORDER BY updated"
+        ).fetchall():
+            if _gpu_key(json.loads(candidate_payload).get('profile', {}).get('gpu')) == target_gpu:
+                row = (candidate_id, candidate_payload)
+                break
         if row is None:
             _notify_unreported_recent(db, state)
             return
@@ -671,29 +767,40 @@ def run_job(db, state):
                 job['model_path'] = model_path
                 write(run / 'job.json', job)
             arguments = [str(run / 'job.json'), str(run)]
-            command = ['labflow', 'run', '--project', str(run), '--priority', '0']
-            if profile.get('freeze_attempt'):
-                entry = run / 'entry.py'
-                entry.write_text('import os, sys\nos.execv(sys.argv[1], sys.argv[1:])\n')
-                command += ['--freeze-script', str(entry), '--', '/usr/bin/python3', str(entry)]
+            if _should_use_labflow(profile):
+                command = ['labflow', 'run', '--project', str(run), '--priority', '0']
+                if target_gpu != 'default':
+                    command += ['--gpu', target_gpu]
+                if profile.get('freeze_attempt'):
+                    entry = run / 'entry.py'
+                    entry.write_text('import os, sys\nos.execv(sys.argv[1], sys.argv[1:])\n')
+                    command += ['--freeze-script', str(entry), '--', '/usr/bin/python3', str(entry)]
+                else:
+                    command += ['--']
+                command += [*profile['command'], *arguments]
             else:
-                command += ['--']
-            command += [*profile['command'], *arguments]
+                command = [*profile['command'], *arguments]
             env = {key: value for key, value in os.environ.items()
                    if key not in {'GH_TOKEN', 'HF_TOKEN', 'GITHUB_TOKEN'}}
+            prep_timeout = profile.get('prepare_timeout_seconds', 3600) or None
+            run_timeout = profile.get('timeout_seconds', 14400) or None
             with (run / 'worker.log').open('w') as log:
                 if preparation := profile.get('prepare'):
                     subprocess.run([*preparation, *arguments], stdout=log,
-                                   stderr=subprocess.STDOUT, check=True, env=env)
-                subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True, env=env)
+                                   stderr=subprocess.STDOUT, check=True, env=env,
+                                   timeout=prep_timeout)
+                subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True,
+                               env=env, timeout=run_timeout)
             result = json.loads((run / 'result.json').read_text())
             if result['verdict'] not in {'improved', 'regressed', 'inconclusive', 'blocked'}:
                 raise ValueError('Invalid benchmark verdict')
             summary.update(status=result['verdict'], result=result)
-        except (OSError, subprocess.CalledProcessError, ValueError, KeyError, ImportError) as error:
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, ImportError) as error:
             summary['error'] = str(error)
             log_path = run / 'worker.log'
-            if isinstance(error, subprocess.CalledProcessError) and log_path.exists():
+            if isinstance(error, subprocess.CalledProcessError) and error.returncode == 75:
+                summary.update(status='deferred', error='Waiting for Labflow recovery')
+            elif isinstance(error, subprocess.CalledProcessError) and log_path.exists():
                 with log_path.open('rb') as log:
                     log.seek(max(0, log_path.stat().st_size - 4096))
                     tail = log.read().decode(errors='replace')
@@ -1079,6 +1186,83 @@ def cmd_show(db, state, args):
                     print(f'  {metric:28s} baseline={base}  candidate={matched}')
 
 
+def _metric_number(value):
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        m = re.search(r'-?\d+(?:\.\d+)?', value)
+        if m:
+            return float(m.group(0))
+    return None
+
+
+def cmd_compare(db, state, args):
+    id_a, id_b = resolve_job_ids(db, [args.job_a, args.job_b])
+    _, sum_a = latest_run_summary(state, id_a)
+    _, sum_b = latest_run_summary(state, id_b)
+    if not sum_a or not sum_b:
+        raise SystemExit('Both jobs must have a completed summary.json to compare.')
+    metrics_a = (sum_a.get('result') or {}).get('metrics') or {}
+    metrics_b = (sum_b.get('result') or {}).get('metrics') or {}
+    keys = sorted(set(metrics_a) | set(metrics_b))
+    print(f'A: {id_a[:8]} ({sum_a.get("status")})  vs  B: {id_b[:8]} ({sum_b.get("status")})')
+    if not keys:
+        print('No comparable metrics recorded.')
+        return
+    print(f"\n{'METRIC':32s}  {'JOB A':>14s}  {'JOB B':>14s}  {'DELTA':>10s}")
+    print('-' * 76)
+    for key in keys:
+        va = (metrics_a.get(key) or {}).get('matched', (metrics_a.get(key) or {}).get('tuned', '—'))
+        vb = (metrics_b.get(key) or {}).get('matched', (metrics_b.get(key) or {}).get('tuned', '—'))
+        na, nb = _metric_number(va), _metric_number(vb)
+        delta = f'{((nb - na) / na) * 100:+.1f}%' if (na and nb is not None) else '—'
+        print(f'{key[:32]:32s}  {str(va)[:14]:>14s}  {str(vb)[:14]:>14s}  {delta:>10s}')
+
+
+def cmd_logs(db, state, args):
+    job_id, = resolve_job_ids(db, [args.job])
+    attempt = latest_run_dir(state, job_id)
+    if not attempt or not (attempt / 'worker.log').is_file():
+        raise SystemExit(f'No worker.log found for job {job_id[:8]}')
+    log_path = attempt / 'worker.log'
+    lines = log_path.read_text(errors='replace').splitlines()
+    for line in (lines[-args.tail:] if args.tail > 0 else lines):
+        print(line)
+    if not args.follow:
+        return
+    try:
+        with log_path.open('r', errors='replace') as fh:
+            fh.seek(0, os.SEEK_END)
+            while True:
+                chunk = fh.read()
+                if chunk:
+                    sys.stdout.write(chunk)
+                    sys.stdout.flush()
+                else:
+                    time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_install_systemd(args):
+    repo_dir = Path(__file__).resolve().parent
+    target_dir = Path(args.dir).expanduser()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    py = sys.executable
+    units = {
+        'autobench-watch.service': f'[Unit]\nDescription=Autobench upstream release poll\n\n[Service]\nType=oneshot\nWorkingDirectory={repo_dir}\nExecStart={py} {repo_dir / "autobench.py"} poll\n',
+        'autobench-watch.timer': '[Unit]\nDescription=Poll upstreams every 30 minutes\n\n[Timer]\nOnBootSec=5min\nOnUnitActiveSec=30min\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n',
+        'autobench-worker.service': f'[Unit]\nDescription=Autobench queued benchmark worker\n\n[Service]\nType=oneshot\nWorkingDirectory={repo_dir}\nExecStart={py} {repo_dir / "autobench.py"} work\n',
+        'autobench-worker.timer': '[Unit]\nDescription=Dispatch queued benchmarks every 5 minutes\n\n[Timer]\nOnBootSec=2min\nOnUnitActiveSec=5min\n\n[Install]\nWantedBy=timers.target\n',
+        'autobench-wiki.service': f'[Unit]\nDescription=Autobench local wiki builder\n\n[Service]\nType=oneshot\nWorkingDirectory={repo_dir}\nExecStart={py} {repo_dir / "wiki/build.py"}\n',
+        'autobench-wiki.timer': '[Unit]\nDescription=Rebuild local wiki every 15 minutes\n\n[Timer]\nOnBootSec=3min\nOnUnitActiveSec=15min\n\n[Install]\nWantedBy=timers.target\n',
+    }
+    for name, content in units.items():
+        (target_dir / name).write_text(content)
+    print(f'Wrote {len(units)} systemd user units to {target_dir}')
+    print('Run: systemctl --user daemon-reload && systemctl --user enable --now autobench-watch.timer autobench-worker.timer autobench-wiki.timer')
+
+
 def cmd_cancel(db, args):
     if args.jobs:
         targets = resolve_job_ids(db, args.jobs)
@@ -1196,7 +1380,8 @@ def main():
     sub = parser.add_subparsers(dest='action', required=True)
     sub.add_parser('inventory', help='Scan local repos and HF cache into inventory.json')
     sub.add_parser('poll', help='Poll configured upstreams for new releases')
-    sub.add_parser('work', help='Execute one queued benchmark job via Labflow')
+    p_work = sub.add_parser('work', help='Execute one queued benchmark job via Labflow')
+    p_work.add_argument('--gpu', default=None, help='GPU slot/index for this worker (default: single shared GPU)')
 
     p_status = sub.add_parser('status', help='Show summary counts and recent jobs')
     p_status.add_argument('--state', dest='state_filter',
@@ -1208,6 +1393,18 @@ def main():
 
     p_show = sub.add_parser('show', help='Inspect one job by ID or unique prefix')
     p_show.add_argument('job', help='Job ID or unique prefix')
+
+    p_cmp = sub.add_parser('compare', help='Compare metrics between two jobs side-by-side')
+    p_cmp.add_argument('job_a', help='First job ID or unique prefix')
+    p_cmp.add_argument('job_b', help='Second job ID or unique prefix')
+
+    p_logs = sub.add_parser('logs', help='Show worker.log for a job by ID or unique prefix')
+    p_logs.add_argument('job', help='Job ID or unique prefix')
+    p_logs.add_argument('--tail', type=int, default=80, help='Number of trailing lines (0 for all)')
+    p_logs.add_argument('-f', '--follow', action='store_true', help='Follow log output')
+
+    p_systemd = sub.add_parser('install-systemd', help='Generate systemd user units for this checkout')
+    p_systemd.add_argument('--dir', default='~/.config/systemd/user', help='Target unit directory')
 
     p_cancel = sub.add_parser('cancel', help='Cancel queued or deferred jobs')
     p_cancel.add_argument('jobs', nargs='*', help='Job ID prefixes')
@@ -1270,7 +1467,7 @@ def main():
                 write(state / 'poll-errors.json', errors)
                 print(f'Poll completed with {len(errors)} source errors')
         elif args.action == 'work':
-            run_job(db, state)
+            run_job(db, state, gpu=args.gpu)
         elif args.action == 'releases':
             for source, payload in db.execute('SELECT source, payload FROM releases ORDER BY source'):
                 if args.source and args.source.casefold() not in source.casefold():
@@ -1292,6 +1489,12 @@ def main():
             cmd_status(db, state, args)
         elif args.action == 'show':
             cmd_show(db, state, args)
+        elif args.action == 'compare':
+            cmd_compare(db, state, args)
+        elif args.action == 'logs':
+            cmd_logs(db, state, args)
+        elif args.action == 'install-systemd':
+            cmd_install_systemd(args)
         elif args.action == 'cancel':
             args.state = args.cancel_state
             cmd_cancel(db, args)

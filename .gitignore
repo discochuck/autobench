@@ -31,3 +31,5 @@ __pycache__/
 /tetris.html
 /inkling-16g-hillclimb-20261201-112936/arms/*/*.jsonl
 /inkling-16g-hillclimb-20261201-112936/arms/*/launch.json
+/inkling-16g-hillclimb-20261201-112936/
+sources.toml

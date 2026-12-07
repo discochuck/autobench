@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autobench"
+version = "0.1.0"
+description = "Automated upstream release watcher, pinned GGUF/engine benchmark queue, and offline infographic generator."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+autobench = "autobench:main"
+
+[tool.setuptools]
+py-modules = ["autobench", "benchmark_card"]

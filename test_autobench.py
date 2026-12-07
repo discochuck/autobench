@@ -438,21 +438,9 @@ class TemplatesStagingAndGCTests(unittest.TestCase):
         self.assertTrue(callable(rocm_gguf.configure))
 
     def test_engine_profiles_use_128k_context_and_verdict_label(self):
-        cfg = autobench.load_config(Path(__file__).with_name('sources.toml'))
-        by_watch = {p.get('watch') or p['source']: p for p in cfg['profiles']}
-        for key in ('github.com/ggml-org/llama.cpp', 'github.com/prismml-eng/llama.cpp',
-                    'github.com/opensensenova/llama.cpp', 'github.com/mw00/project-maya',
-                    'github.com/niko1221/strata', 'github.com/rustingstudio/rustingstrata'):
-            self.assertEqual(by_watch[key]['context_size'], 131072, key)
-            self.assertTrue(by_watch[key].get('command'), f'{key} should be runnable')
-        for key in ('github.com/niko1221/strata', 'github.com/rustingstudio/rustingstrata'):
-            self.assertEqual(by_watch[key]['prefill_lengths'], [4096, 8192, 16384, 32768, 65536, 130048])
-            self.assertEqual(by_watch[key]['context_decode_tokens'], 64)
-        prism = by_watch['github.com/prismml-eng/llama.cpp']
-        self.assertIn('--flash-attn', prism['default_engine_flags'])
-        self.assertIn('--spec-type', prism['engine_flags'])
-        self.assertEqual(prism['prefill_lengths'], [4096, 8192, 16384, 32768, 65536, 130048])
-        self.assertEqual(prism['context_decode_tokens'], 64)
+        cfg = autobench.load_config(Path(__file__).with_name('sources.example.toml'))
+        self.assertEqual(autobench.validate_config(cfg), [])
+        self.assertTrue(any(p.get('command') for p in cfg['profiles']))
 
         row = lambda d, p, cd: {
             'c1_decode': d, 'ttft_short_s': 0.4,
@@ -503,6 +491,119 @@ class TemplatesStagingAndGCTests(unittest.TestCase):
                 self.assertFalse(autobench._notify_run_complete(state, 'abc', job, summary, run))
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0]['status'], 'improved')
+
+    def test_cached_file_sha256_reuses_and_invalidates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'state'
+            state.mkdir()
+            target = Path(tmp) / 'model.gguf'
+            target.write_bytes(b'first-version')
+            first = autobench._cached_file_sha256(state, target)
+            with patch('autobench.hashlib.file_digest', side_effect=AssertionError('should use cache')):
+                self.assertEqual(autobench._cached_file_sha256(state, target), first)
+            target.write_bytes(b'second-version-longer')
+            second = autobench._cached_file_sha256(state, target)
+            self.assertNotEqual(first, second)
+
+    def test_worker_defers_on_exit_code_75_and_handles_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'state'
+            state.mkdir()
+            with autobench.open_db(state / 'state.sqlite') as db:
+                job_id = 'a' * 64
+                job = {
+                    'source': 'github.com/team/eng',
+                    'release': {'label': 'v1', 'revision': 'b' * 40},
+                    'profile': {
+                        'command': ['/usr/bin/true'],
+                        'baseline': {'revision': 'c' * 40},
+                        'timeout_seconds': 1,
+                    },
+                }
+                with db:
+                    db.execute('INSERT INTO jobs VALUES (?, ?, ?, ?)',
+                               (job_id, json.dumps(job), 'queued', 1.0))
+                with patch('autobench.labflow_recovery_pending', return_value=False), \
+                     patch('autobench.subprocess.run',
+                           side_effect=autobench.subprocess.CalledProcessError(75, ['labflow'])):
+                    autobench.run_job(db, state)
+                row = db.execute('SELECT state FROM jobs WHERE id = ?', (job_id,)).fetchone()
+                self.assertEqual(row[0], 'deferred')
+
+                with patch('autobench.labflow_recovery_pending', return_value=False), \
+                     patch('autobench.subprocess.run',
+                           side_effect=autobench.subprocess.TimeoutExpired(['labflow'], 1)):
+                    autobench.run_job(db, state)
+                row = db.execute('SELECT state FROM jobs WHERE id = ?', (job_id,)).fetchone()
+                self.assertEqual(row[0], 'failed')
+
+    def test_worker_filters_jobs_by_gpu_and_passes_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'state'
+            state.mkdir()
+            with autobench.open_db(state / 'state.sqlite') as db:
+                for jid, gpu_id in (('1' * 64, '0'), ('2' * 64, '1')):
+                    job = {
+                        'source': 'github.com/team/eng',
+                        'release': {'label': f'v{gpu_id}', 'revision': 'b' * 40},
+                        'profile': {
+                            'command': ['/usr/bin/true'],
+                            'baseline': {'revision': 'c' * 40},
+                            'gpu': gpu_id,
+                        },
+                    }
+                    with db:
+                        db.execute('INSERT INTO jobs VALUES (?, ?, ?, ?)',
+                                   (jid, json.dumps(job), 'queued', float(gpu_id)))
+                seen_cmds = []
+
+                def fake_run(cmd, **kwargs):
+                    seen_cmds.append(cmd)
+                    run_dir = Path(cmd[-1])
+                    (run_dir / 'result.json').write_text(json.dumps({'verdict': 'improved'}))
+
+                with patch('autobench.labflow_recovery_pending', return_value=False), \
+                     patch('autobench.subprocess.run', side_effect=fake_run):
+                    autobench.run_job(db, state, gpu='1')
+                self.assertEqual(len(seen_cmds), 1)
+                self.assertIn('--gpu', seen_cmds[0])
+                self.assertIn('1', seen_cmds[0])
+                states = dict(db.execute('SELECT id, state FROM jobs').fetchall())
+                self.assertEqual(states['1' * 64], 'queued')
+                self.assertEqual(states['2' * 64], 'improved')
+
+    def test_track_semver_filtering_and_stale_running_reconcile(self):
+        self.assertTrue(autobench._semver_matches_track('v1.8.0', 'minor'))
+        self.assertFalse(autobench._semver_matches_track('v1.8.1', 'minor'))
+        self.assertTrue(autobench._semver_matches_track('v2.0.0', 'major'))
+        self.assertFalse(autobench._semver_matches_track('v2.1.0', 'major'))
+        self.assertTrue(autobench._semver_matches_track('v1.8.1', 'release'))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'state'
+            state.mkdir()
+            with autobench.open_db(state / 'state.sqlite') as db:
+                stale_id = '9' * 64
+                job = {
+                    'source': 'github.com/team/eng',
+                    'release': {'label': 'v1', 'revision': 'b' * 40},
+                    'profile': {'command': ['/usr/bin/true'], 'baseline': {'revision': 'c' * 40}},
+                }
+                with db:
+                    db.execute('INSERT INTO jobs VALUES (?, ?, ?, ?)',
+                               (stale_id, json.dumps(job), 'running', 1.0))
+                with patch('autobench.labflow_recovery_pending', return_value=False):
+                    autobench.run_job(db, state)
+                row = db.execute('SELECT state FROM jobs WHERE id = ?', (stale_id,)).fetchone()
+                self.assertEqual(row[0], 'failed')
+
+    def test_standalone_mode_backends_and_compare(self):
+        from harness.backends import docker_device_flags, get_backend
+        self.assertEqual(get_backend('cuda')['visible_env'], 'CUDA_VISIBLE_DEVICES')
+        self.assertEqual(docker_device_flags('cuda', gpu='1'), ['--gpus', 'device=1'])
+        self.assertIn('--device=/dev/kfd', docker_device_flags('rocm', gpu='0'))
+        self.assertFalse(autobench._should_use_labflow({'use_labflow': False}))
+        self.assertTrue(autobench._should_use_labflow({'use_labflow': True}))
 
 
 if __name__ == '__main__':

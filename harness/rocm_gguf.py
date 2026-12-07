@@ -267,7 +267,8 @@ class Experiment:
             except Exception:
                 pass
             if command('docker','inspect',CANDIDATE,'--format','{{.State.Running}}').strip()=='false':
-                raise RuntimeError('Candidate exited: '+command('docker','logs',CANDIDATE)[-4000:])
+                p=subprocess.run(['docker','logs',CANDIDATE],capture_output=True,text=True)
+                raise RuntimeError('Candidate exited: '+(p.stdout+p.stderr)[-4000:])
             if time.monotonic()>deadline:
                 raise RuntimeError('Candidate readiness timeout')
             time.sleep(1)
