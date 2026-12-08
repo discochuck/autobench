@@ -42,37 +42,6 @@ def prepare(job, output):
     (output / 'snapshots.json').write_text(json.dumps(snapshots, indent=2) + '\n')
 
 
-def synthesize(path, destination, *, threads=4, repeats=3):
-    import numpy as np
-    import soundfile as sf
-    import torch
-    from voxcpm import VoxCPM
-
-    torch.set_num_threads(threads)
-    start = time.perf_counter()
-    model = VoxCPM.from_pretrained(path, local_files_only=True, load_denoiser=False,
-                                   optimize=False, device='cpu')
-    startup = time.perf_counter() - start
-    rate = model.tts_model.sample_rate
-    rows = []
-    for index in range(repeats):
-        torch.manual_seed(42 + index)
-        started = time.perf_counter()
-        stream = model.generate_streaming(text=SENTENCE)
-        try:
-            first = next(stream)
-            latency = time.perf_counter() - started
-            audio = np.concatenate([first, *stream])
-        finally:
-            stream.close()
-        elapsed = time.perf_counter() - started
-        if not audio.size or not np.isfinite(audio).all() or not np.any(audio):
-            raise ValueError('Invalid generated audio')
-        sf.write(destination / f'sample-{index}.wav', audio, rate)
-        rows.append({'rtf': elapsed / (audio.size / rate), 'first_audio_seconds': latency})
-    return dict(startup_seconds=startup, samples=rows)
-
-
 def transcribe(path, fixture, repeats=3, *, threads=4):
     import numpy as np
     from faster_whisper import WhisperModel
@@ -111,11 +80,8 @@ def run(job, output):
     evidence = []
     for index, label in enumerate(('baseline', 'candidate', 'baseline')):
         if profile['audio_task'] == 'synthesis':
-            destination = output / f'audio-{index}'
-            destination.mkdir()
-            result = synthesize(paths[label], destination)
-        else:
-            result = transcribe(paths[label], Path(profile['fixture']))
+            raise ValueError('Synthesis audio benchmarks are not configured in this adapter')
+        result = transcribe(paths[label], Path(profile['fixture']))
             if transcript := profile.get('reference_transcript'):
                 reference = Path(transcript).read_text()
                 for row in result['samples']:

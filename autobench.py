@@ -128,6 +128,15 @@ def load_config(path):
     return config
 
 
+def load_suite(name, base_dir=None):
+    """Load a declarative benchmark suite from suites/<name>.toml."""
+    root = Path(base_dir) if base_dir else Path(__file__).resolve().parent
+    path = Path(name) if Path(name).suffix == '.toml' else (root / 'suites' / f'{name}.toml')
+    if not path.is_file():
+        raise FileNotFoundError(f'Unknown benchmark suite {name!r} ({path})')
+    return tomllib.loads(path.read_text())
+
+
 def validate_config(config):
     """Return a list of schema/path errors across configured profiles."""
     errors = []
@@ -170,6 +179,11 @@ def validate_config(config):
         if backend := profile.get('backend'):
             if str(backend).lower() not in {'rocm', 'cuda', 'vulkan', 'metal'}:
                 errors.append(f'{label}: unsupported backend {backend!r}')
+        for suite_name in profile.get('suites', []):
+            try:
+                load_suite(suite_name)
+            except (OSError, ValueError) as err:
+                errors.append(f'{label}: invalid suite {suite_name!r} ({err})')
     return errors
 
 

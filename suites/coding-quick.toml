@@ -1,0 +1,15 @@
+name = "coding-quick"
+description = "Fast regression screen covering Python, TypeScript, and SQL repair prompts."
+kind = "quality"
+repeats = 2
+max_tokens = 512
+
+[[cases]]
+id = "python/merge_intervals"
+prompt = "Write a Python function merge_intervals(intervals) that merges overlapping [start, end] pairs and returns them sorted."
+expect_substring = "def merge_intervals"
+
+[[cases]]
+id = "sql/top_customers"
+prompt = "Write a SQL query returning the top 5 customer_id values by total order_amount from table orders."
+expect_substring = "ORDER BY"
