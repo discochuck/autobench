@@ -59,6 +59,7 @@ def build_image(revision, profile, output, repo):
         (context / '.dockerignore').write_text('*\n!Dockerfile\n!source.tar\n')
         jobs = int(profile.get('build_jobs') or max(2, min(8, (os.cpu_count() or 4) // 2)))
         examples_flag = 'ON' if repo == 'ikawrakow/ik_llama.cpp' else 'OFF'
+        hip_extra = '-DGGML_HIPBLAS=ON -DAMDGPU_TARGETS=gfx1201' if repo == 'ikawrakow/ik_llama.cpp' else ''
         (context / 'Dockerfile').write_text(f'''FROM {toolchain_ref} AS builder
 USER root
 ADD source.tar /src/
@@ -69,7 +70,7 @@ RUN --mount=type=cache,id=autobench-llama-ccache,target=/ccache \\
       CCACHE_FLAGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"; \\
     fi && \\
     cmake -S /src -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release $CCACHE_FLAGS \\
-      -DGGML_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1201 -DGGML_NATIVE=OFF \\
+      -DGGML_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1201 {hip_extra} -DGGML_NATIVE=OFF \\
       -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES={examples_flag} -DLLAMA_BUILD_TOOLS=ON \\
       -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF \\
       -DCMAKE_BUILD_RPATH=/app -DCMAKE_INSTALL_RPATH=/app \\

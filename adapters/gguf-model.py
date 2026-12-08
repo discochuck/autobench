@@ -557,11 +557,12 @@ def run(job, output):
 
     experiment = Experiment()
     experiment.draft_model = profile.get('draft_model')
+    is_ik = job.get('source', '').endswith('/ik_llama.cpp')
     args = ['--ctx-size', str(bench.CTX), '--parallel', '1', '--jinja',
-            *([] if job.get('source', '').endswith('/ik_llama.cpp') else ['--slots']),
+            *([] if is_ik else ['--slots']),
             '--host', '0.0.0.0', '--port', '8080',
             '--n-gpu-layers', str(profile['gpu_layers']), '--batch-size', '512',
-            '--ubatch-size', '256', '--fit', 'off',
+            '--ubatch-size', '256', *([] if is_ik else ['--fit', 'off']),
             *profile.get('default_engine_flags', []), *profile.get('engine_flags', [])]
     configurations = {name: {'name': name, 'args': ['--model', name, *args]} for name in models}
     write(output / 'environment.json', {'images': images, 'runtimes': runtimes, 'configurations': configurations,
