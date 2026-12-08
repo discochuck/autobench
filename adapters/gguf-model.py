@@ -254,7 +254,7 @@ def tuning_sweep(experiment, bench, output, config, specs, target_length):
             control = experiment.measure(best, label + '-retained')
         else:
             control = right
-    return {'best_trial': best, 'promotion': 'pending qualification', 'trials': decisions}
+    return {'best_trial': best, 'best_sample': control, 'promotion': 'pending qualification', 'trials': decisions}
 
 
 def run(job, output):
@@ -640,8 +640,16 @@ def run(job, output):
                     result['quality'][role]['glb'] = glb_quality(experiment, bench, output, role, glb)
                 write(output / 'quality.json', result['quality'])
         if specs := profile.get('tuning_sweep'):
-            result['tuning'] = tuning_sweep(
+            tuning = tuning_sweep(
                 experiment, bench, output, configurations['candidate'], specs, max(prefill_lengths))
+            best_sample = tuning.pop('best_sample', None)
+            result['tuning'] = tuning
+            if best_sample and any(t.get('passed') for t in tuning.get('trials', [])):
+                for label, extract in measured:
+                    try:
+                        metrics[label]['tuned'] = round(extract(best_sample), 3)
+                    except Exception:
+                        pass
         if serving := profile.get('serving'):
             result['serving'] = {}
             clients = serving['clients']
