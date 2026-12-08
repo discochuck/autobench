@@ -4,7 +4,7 @@
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![Dependencies: Zero](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen)
 
-**Stop guessing whether the latest `llama.cpp`, Strata, or GGUF release is actually faster—or silently regressed at 32K–128K context.**
+**Stop guessing whether the latest `llama.cpp`, Strata, or GGUF release is actually faster or silently regressed at 32K–128K context.**
 Autobench watches GitHub releases and Hugging Face repos, pins every candidate to a 40-char commit SHA and upstream SHA-256, runs matched baseline-vs-candidate A/B screens, and outputs shareable offline PNG infographics and JSON recipes.
 
 ![Sample Autobench Infographic](assets/sample-benchmark.png)
