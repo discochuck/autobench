@@ -19,7 +19,7 @@ from .gguf_info import inventory
 
 ROOT = Path(__file__).resolve().parent
 MODEL_ROOT = ROOT.parents[1]
-CONTAINER = os.environ.get('AUTOBENCH_ROUTER_CONTAINER', '')
+CONTAINER = os.environ.get('AUTOBENCH_ROUTER_CONTAINER', 'omarchy-amd-llm-server-1')
 AUX = 'inference-4b-hillclimb-sensor'
 CANDIDATE = 'inference-4b-hillclimb-candidate'
 BASE = 'http://127.0.0.1:8082'
@@ -132,7 +132,7 @@ class Watch:
 
     def summary(self, start):
         with self.lock:
-            rows = self.samples[start:]
+            rows = self.samples[start:] or self.samples[-1:]
         if not rows:
             raise RuntimeError('Missing memory samples for run')
         return {'samples':len(rows), 'gpu_peak_used_mib':max((r['gpu_total']-r['gpu_free'])/MIB for r in rows),
