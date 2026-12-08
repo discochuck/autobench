@@ -1,0 +1,10 @@
+name = "tool-calling"
+description = "Structured JSON and tool-call schema adherence check."
+kind = "quality"
+repeats = 2
+max_tokens = 256
+
+[[cases]]
+id = "json/strict_object"
+prompt = 'Return ONLY valid JSON matching {"status":"ok","items":[1,2,3]} with no markdown fences.'
+expect_json = true

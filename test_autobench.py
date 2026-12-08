@@ -604,6 +604,24 @@ class TemplatesStagingAndGCTests(unittest.TestCase):
         self.assertIn('--device=/dev/kfd', docker_device_flags('rocm', gpu='0'))
         self.assertFalse(autobench._should_use_labflow({'use_labflow': False}))
         self.assertTrue(autobench._should_use_labflow({'use_labflow': True}))
+        for suite_name in ('speed-128k', 'coding-quick', 'niah', 'tool-calling'):
+            suite = autobench.load_suite(suite_name)
+            self.assertEqual(suite['name'], suite_name)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            job_file = out / 'job.json'
+            job_file.write_text(json.dumps({
+                'profile': {
+                    'eval_cmd': [
+                        autobench.sys.executable, '-c',
+                        'import json; print(json.dumps({"results": {"gsm8k": {"exact_match": 0.85}}}))',
+                    ],
+                },
+            }))
+            bridge = Path(__file__).with_name('adapters') / 'eval-bridge.py'
+            autobench.subprocess.run([autobench.sys.executable, str(bridge), str(job_file), str(out)], check=True)
+            res = json.loads((out / 'result.json').read_text())
+            self.assertEqual(res['metrics']['gsm8k/exact_match']['matched'], 0.85)
 
 
 if __name__ == '__main__':

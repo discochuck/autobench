@@ -1,0 +1,7 @@
+name = "niah"
+description = "Needle-in-a-haystack exact retrieval across long context depths."
+kind = "retrieval"
+depths = [0.1, 0.5, 0.9]
+context_lengths = [8192, 32768, 65536, 128000]
+needle_template = "The secret project verification code is {code}."
+question = "What is the secret project verification code? Reply with only the code."

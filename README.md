@@ -15,6 +15,7 @@ Autobench watches GitHub releases and Hugging Face repos, pins every candidate t
 | --- | --- |
 | **Engines** | `llama.cpp`, `prismml-eng/llama.cpp`, `opensensenova/llama.cpp`, `Strata`, `RustingStrata`, `Project Maya`, plus any **OpenAI-compatible `/v1/chat/completions`** server (Ollama, vLLM, SGLang, LM Studio, `local-studio`) |
 | **Backends** | `rocm`, `cuda`, `vulkan`, `metal` (`harness/backends.py`) |
+| **Suites & Evals** | Declarative `suites/*.toml` (`speed-128k`, `coding-quick`, `niah`, `tool-calling`) + external eval bridge (`adapters/eval-bridge.py` for `lm-eval`, `evalplus`, `llama-eval.py`) |
 | **Tracking Modes** | `release` (default), `minor`, `major`, `commits` |
 | **GPU Execution** | Standalone (`use_labflow = false`) or queued via [Labflow](https://github.com/discochuck/labflow) with single- or multi-GPU (`--gpu`) support |
 
