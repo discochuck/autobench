@@ -54,7 +54,7 @@ def prepare(job: dict, run_dir: Path) -> None:
 
 
 def _measure_arm(image: str, fixture: Path, ctx: int, prefill_lengths: list[int],
-                 decode_tokens: int, watch: rocm_gguf.MemoryWatch, label: str, run_dir: Path) -> dict:
+                 decode_tokens: int, watch: rocm_gguf.Watch, label: str, run_dir: Path) -> dict:
     cname = f'autobench-ollama-{label}-{os.getpid()}'
     subprocess.run(['docker', 'rm', '-f', cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     t0 = time.monotonic()
@@ -162,7 +162,7 @@ def run(job: dict, run_dir: Path) -> None:
             subprocess.run(['docker', 'stop', '-t', '60', ROUTER], check=True)
 
     rocm_gguf.ROOT = run_dir
-    watch = rocm_gguf.MemoryWatch()
+    watch = rocm_gguf.Watch()
     watch.start()
     try:
         before = _measure_arm(staging['baseline_image'], fixture, ctx, prefill_lengths, decode_tokens, watch, 'control-before', run_dir)
