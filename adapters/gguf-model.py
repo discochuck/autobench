@@ -558,7 +558,8 @@ def run(job, output):
     experiment = Experiment()
     experiment.draft_model = profile.get('draft_model')
     args = ['--ctx-size', str(bench.CTX), '--parallel', '1', '--jinja',
-            '--slots', '--host', '0.0.0.0', '--port', '8080',
+            *([] if job.get('source', '').endswith('/ik_llama.cpp') else ['--slots']),
+            '--host', '0.0.0.0', '--port', '8080',
             '--n-gpu-layers', str(profile['gpu_layers']), '--batch-size', '512',
             '--ubatch-size', '256', '--fit', 'off',
             *profile.get('default_engine_flags', []), *profile.get('engine_flags', [])]
