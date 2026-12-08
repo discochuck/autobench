@@ -178,9 +178,19 @@ def render_svg(card):
     other_sec = sec_map.get('other measurements')
     compact_rendered = False
     if pp_sec and tg_sec:
-        pp_by_lbl = {r['label']: _delta_pct(r['values']) for r in pp_sec.get('rows', [])}
-        tg_by_lbl = {r['label']: _delta_pct(r['values']) for r in tg_sec.get('rows', [])}
-        ttft_by_lbl = {r['label']: _delta_pct(r['values'], lower_is_better=True) for r in (ttft_sec or {}).get('rows', [])}
+        def _pair(vals):
+            if len(vals) < 2:
+                return None
+            b_vals = [vals[0]] + ([vals[2]] if len(vals) >= 3 and isinstance(vals[2], (int, float)) else [])
+            b_vals = [v for v in b_vals if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0]
+            c = vals[1]
+            if not b_vals or not isinstance(c, (int, float)) or isinstance(c, bool) or not math.isfinite(c) or c <= 0:
+                return None
+            base = sum(b_vals) / len(b_vals)
+            return base, c, (c - base) / base * 100.0
+
+        pp_pairs = {r['label']: _pair(r['values']) for r in pp_sec.get('rows', [])}
+        tg_pairs = {r['label']: _pair(r['values']) for r in tg_sec.get('rows', [])}
         buckets = []
         seen = set()
         for r in pp_sec.get('rows', []):
@@ -191,11 +201,11 @@ def render_svg(card):
                 short = f'{round(int(digits) / 1024)}K'
             if short in seen:
                 continue
-            pp_d = pp_by_lbl.get(lbl)
-            tg_d = tg_by_lbl.get(lbl)
-            if pp_d is not None and tg_d is not None:
+            pp_p = pp_pairs.get(lbl)
+            tg_p = tg_pairs.get(lbl)
+            if pp_p and tg_p:
                 seen.add(short)
-                buckets.append((short, pp_d, tg_d, ttft_by_lbl.get(lbl)))
+                buckets.append((short, pp_p, tg_p))
         buckets = buckets[:6]
         if buckets:
             compact_rendered = True
@@ -223,8 +233,8 @@ def render_svg(card):
                 elif 'gpu peak' in rl or 'vram' in rl:
                     vram_v = _cand_val(r['values'])
             kpis = [
-                ('SHORT DECODE', f'{short_dec:.1f} tok/s' if short_dec else '—', f'{short_dec_d:+.1f}% vs base' if short_dec_d is not None else '', '#10b981' if (short_dec_d or 0) >= 0 else '#f43f5e'),
-                ('PEAK PREFILL', f'{best_pp:,.0f} tok/s' if best_pp else '—', f'{best_pp_d:+.1f}% vs base' if best_pp_d is not None else '', '#10b981' if (best_pp_d or 0) >= 0 else '#f43f5e'),
+                ('SHORT DECODE', f'{short_dec:.1f} tok/s' if short_dec else '—', f'{short_dec_d:+.1f}% vs A' if short_dec_d is not None else '', '#10b981' if (short_dec_d or 0) >= 0 else '#f43f5e'),
+                ('PEAK PREFILL', f'{best_pp:,.0f} tok/s' if best_pp else '—', f'{best_pp_d:+.1f}% vs A' if best_pp_d is not None else '', '#10b981' if (best_pp_d or 0) >= 0 else '#f43f5e'),
                 ('STARTUP', f'{startup_v:.2f} s' if startup_v is not None else '—', 'cold boot to ready', SERIES[0]),
                 ('PEAK VRAM', f'{vram_v / 1024:.2f} GiB' if vram_v is not None else '—', f'{vram_v:,.0f} MiB' if vram_v is not None else '', SERIES[0]),
             ]
@@ -238,58 +248,37 @@ def render_svg(card):
                     label(kx + 18, y + 74, ksub, 12, kcol, 600)
             y += 102
 
+            # A2 Bullet Charts: Prefill (left) + Decode (right)
             half = (content - 16) / 2
-            panel_h = 84 + len(buckets) * 36
+            panel_h = 84 + len(buckets) * 38
             lx, rx = margin, margin + half + 16
             rect(lx, y, half, panel_h, PANEL, 13, EDGE)
             rect(rx, y, half, panel_h, PANEL, 13, EDGE)
-            label(lx + 22, y + 32, 'PREFILL vs DECODE TRADEOFF (Δ%)', 16, INK, 700)
-            label(lx + 22, y + 50, 'Left: Prefill Δ  ·  Right: Decode Δ  (green = faster, red = regressed)', 12, MUTED)
-            label(rx + 22, y + 32, 'DELTA HEATMAP MATRIX', 16, INK, 700)
-            label(rx + 22, y + 50, 'Per-context % change vs baseline bracket', 12, MUTED)
+            label(lx + 22, y + 32, 'PREFILL THROUGHPUT (A vs B)', 16, INK, 700)
+            label(lx + 22, y + 50, 'White tick = Base (A)  ·  Bar = Candidate (B) tok/s', 12, MUTED)
+            label(rx + 22, y + 32, 'DECODE THROUGHPUT (A vs B)', 16, INK, 700)
+            label(rx + 22, y + 50, 'White tick = Base (A)  ·  Bar = Candidate (B) tok/s', 12, MUTED)
 
-            # 02: Diverging Butterfly
-            cx = lx + half / 2
-            max_abs = max([10.0] + [abs(b[1]) for b in buckets] + [abs(b[2]) for b in buckets])
-            bar_max = (half / 2) - 92
-            elements.append(f'<line x1="{cx}" y1="{y + 62}" x2="{cx}" y2="{y + panel_h - 14}" stroke="{RULE}" stroke-width="1.5"/>')
-            for i, (short, pp_d, tg_d, _) in enumerate(buckets):
-                ry = y + 78 + i * 36
-                w_pp = max(3.0, abs(pp_d) / max_abs * bar_max)
-                w_tg = max(3.0, abs(tg_d) / max_abs * bar_max)
-                c_pp = '#10b981' if pp_d >= 0 else '#f43f5e'
-                c_tg = '#10b981' if tg_d >= 0 else '#f43f5e'
-                rect(cx - 26 - w_pp, ry - 9, w_pp, 18, c_pp, 4)
-                rect(cx + 26, ry - 9, w_tg, 18, c_tg, 4)
-                label(cx, ry + 5, short, 13, INK, 700, 'middle')
-                label(cx - 32 - w_pp, ry + 5, f'{pp_d:+.1f}%', 12, c_pp, 700, 'end')
-                label(cx + 32 + w_tg, ry + 5, f'{tg_d:+.1f}%', 12, c_tg, 700, 'start')
+            pp_max = max(max(b[1][0], b[1][1]) for b in buckets) * 1.12
+            tg_max = max(max(b[2][0], b[2][1]) for b in buckets) * 1.12
+            track_w = half - 220
 
-            # 07: Delta Heatmap
-            cols = ['Prefill Δ', 'Decode Δ', 'TTFT Δ']
-            col_w = (half - 110) / 3
-            for j, cname in enumerate(cols):
-                label(rx + 92 + j * col_w + col_w / 2, y + 68, cname, 12, MUTED, 700, 'middle')
-            def _heat(v):
-                if v is None:
-                    return '#1e293b'
-                if v >= 15:
-                    return '#059669'
-                if v >= 4:
-                    return '#10b981'
-                if v <= -15:
-                    return '#e11d48'
-                if v <= -4:
-                    return '#f43f5e'
-                return '#334155'
-            for i, (short, pp_d, tg_d, tt_d) in enumerate(buckets):
-                ry = y + 78 + i * 36
-                label(rx + 78, ry + 14, short, 13, INK, 700, 'end')
-                for j, val in enumerate((pp_d, tg_d, tt_d)):
-                    hx = rx + 92 + j * col_w + 3
-                    rect(hx, ry - 4, col_w - 6, 26, _heat(val), 5)
-                    txt = f'{val:+.1f}%' if val is not None else '—'
-                    label(hx + (col_w - 6) / 2, ry + 14, txt, 12, '#f8fafc', 700, 'middle')
+            def _bullet(px, ry, short, base_v, cand_v, delta_p, vmax, fmt):
+                label(px + 62, ry + 5, short, 13, INK, 700, 'end')
+                tx = px + 74
+                rect(tx, ry - 9, track_w, 18, '#1e293b', 4)
+                bw = max(4.0, (cand_v / vmax) * track_w)
+                col = '#10b981' if delta_p >= 2.0 else ('#f43f5e' if delta_p <= -2.0 else '#64748b')
+                rect(tx, ry - 6, bw, 12, col, 3)
+                ax = tx + (base_v / vmax) * track_w
+                elements.append(f'<line x1="{ax:.1f}" y1="{ry - 12}" x2="{ax:.1f}" y2="{ry + 12}" stroke="#f8fafc" stroke-width="2.5"/>')
+                val_txt = f'{format(cand_v, fmt)} ({delta_p:+.1f}%)'
+                label(tx + track_w + 10, ry + 5, val_txt, 12, col if abs(delta_p) >= 2.0 else INK, 700, 'start')
+
+            for i, (short, pp_p, tg_p) in enumerate(buckets):
+                ry = y + 80 + i * 38
+                _bullet(lx, ry, short, pp_p[0], pp_p[1], pp_p[2], pp_max, ',.0f')
+                _bullet(rx, ry, short, tg_p[0], tg_p[1], tg_p[2], tg_max, '.1f')
 
             y += panel_h + 15
 
