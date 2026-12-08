@@ -154,6 +154,101 @@ def render_svg(card):
     y = block(margin, 32, card['kicker'].upper(), 15, content, SERIES[0], 700) + 6
     y = block(margin, y, card['title'], 38, content, INK, 700)
     y = block(margin, y, card['description'], 19, content, MUTED) + 19
+
+    # Visual summary: 02 Diverging Butterfly (left) + 07 Delta Heatmap (right)
+    def _delta_pct(vals, lower_is_better=False):
+        if len(vals) < 2:
+            return None
+        b_vals = [vals[0]] + ([vals[2]] if len(vals) >= 3 and isinstance(vals[2], (int, float)) else [])
+        b_vals = [v for v in b_vals if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0]
+        c = vals[1]
+        if not b_vals or not isinstance(c, (int, float)) or isinstance(c, bool) or not math.isfinite(c) or c <= 0:
+            return None
+        base = sum(b_vals) / len(b_vals)
+        pct = ((base - c) / base * 100.0) if lower_is_better else ((c - base) / base * 100.0)
+        return pct
+
+    sec_map = {s.get('title', '').lower(): s for s in card.get('sections', [])}
+    pp_sec = sec_map.get('prefill')
+    tg_sec = sec_map.get('decode')
+    ttft_sec = sec_map.get('time to first token')
+    if pp_sec and tg_sec:
+        pp_by_lbl = {r['label']: _delta_pct(r['values']) for r in pp_sec.get('rows', [])}
+        tg_by_lbl = {r['label']: _delta_pct(r['values']) for r in tg_sec.get('rows', [])}
+        ttft_by_lbl = {r['label']: _delta_pct(r['values'], lower_is_better=True) for r in (ttft_sec or {}).get('rows', [])}
+        # Deduplicate into compact bucket labels (e.g. 4K, 8K, 16K, 32K, 64K, 127K)
+        buckets = []
+        seen = set()
+        for r in pp_sec.get('rows', []):
+            lbl = r['label']
+            short = lbl.replace(',096 tokens', 'K').replace(',192 tokens', 'K').replace(',384 tokens', 'K')
+            short = short.replace(',768 tokens', 'K').replace(',536 tokens', 'K').replace(',048 tokens', 'K')
+            digits = ''.join(ch for ch in lbl if ch.isdigit())
+            if digits and int(digits) >= 1000:
+                short = f'{round(int(digits) / 1024)}K'
+            if short in seen:
+                continue
+            pp_d = pp_by_lbl.get(lbl)
+            tg_d = tg_by_lbl.get(lbl)
+            if pp_d is not None and tg_d is not None:
+                seen.add(short)
+                buckets.append((short, pp_d, tg_d, ttft_by_lbl.get(lbl)))
+        buckets = buckets[:6]
+        if buckets:
+            half = (content - 16) / 2
+            panel_h = 84 + len(buckets) * 34
+            lx, rx = margin, margin + half + 16
+            rect(lx, y, half, panel_h, PANEL, 13, EDGE)
+            rect(rx, y, half, panel_h, PANEL, 13, EDGE)
+            label(lx + 22, y + 32, 'PREFILL vs DECODE TRADEOFF (Δ%)', 16, INK, 700)
+            label(lx + 22, y + 50, 'Left: Prefill Δ  ·  Right: Decode Δ  (green = faster, red = regressed)', 12, MUTED)
+            label(rx + 22, y + 32, 'DELTA HEATMAP MATRIX', 16, INK, 700)
+            label(rx + 22, y + 50, 'Per-context % change vs baseline bracket', 12, MUTED)
+
+            # 02: Diverging Butterfly
+            cx = lx + half / 2
+            max_abs = max([10.0] + [abs(b[1]) for b in buckets] + [abs(b[2]) for b in buckets])
+            bar_max = (half / 2) - 92
+            elements.append(f'<line x1="{cx}" y1="{y + 62}" x2="{cx}" y2="{y + panel_h - 14}" stroke="{RULE}" stroke-width="1.5"/>')
+            for i, (short, pp_d, tg_d, _) in enumerate(buckets):
+                ry = y + 76 + i * 34
+                w_pp = max(3.0, abs(pp_d) / max_abs * bar_max)
+                w_tg = max(3.0, abs(tg_d) / max_abs * bar_max)
+                c_pp = '#10b981' if pp_d >= 0 else '#f43f5e'
+                c_tg = '#10b981' if tg_d >= 0 else '#f43f5e'
+                rect(cx - 26 - w_pp, ry - 9, w_pp, 18, c_pp, 4)
+                rect(cx + 26, ry - 9, w_tg, 18, c_tg, 4)
+                label(cx, ry + 5, short, 13, INK, 700, 'middle')
+                label(cx - 32 - w_pp, ry + 5, f'{pp_d:+.1f}%', 12, c_pp, 700, 'end')
+                label(cx + 32 + w_tg, ry + 5, f'{tg_d:+.1f}%', 12, c_tg, 700, 'start')
+
+            # 07: Delta Heatmap
+            cols = ['Prefill Δ', 'Decode Δ', 'TTFT Δ']
+            col_w = (half - 110) / 3
+            for j, cname in enumerate(cols):
+                label(rx + 92 + j * col_w + col_w / 2, y + 68, cname, 12, MUTED, 700, 'middle')
+            def _heat(v):
+                if v is None:
+                    return '#1e293b'
+                if v >= 15:
+                    return '#059669'
+                if v >= 4:
+                    return '#10b981'
+                if v <= -15:
+                    return '#e11d48'
+                if v <= -4:
+                    return '#f43f5e'
+                return '#334155'
+            for i, (short, pp_d, tg_d, tt_d) in enumerate(buckets):
+                ry = y + 76 + i * 34
+                label(rx + 78, ry + 14, short, 13, INK, 700, 'end')
+                for j, val in enumerate((pp_d, tg_d, tt_d)):
+                    hx = rx + 92 + j * col_w + 3
+                    rect(hx, ry - 4, col_w - 6, 26, _heat(val), 5)
+                    txt = f'{val:+.1f}%' if val is not None else '—'
+                    label(hx + (col_w - 6) / 2, ry + 14, txt, 12, '#f8fafc', 700, 'middle')
+
+            y += panel_h + 15
     for section in card['sections']:
         columns = section['columns']
         limit = max(1, min(6, int(section.get('columns_per_panel', 5))))
