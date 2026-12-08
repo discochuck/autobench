@@ -101,7 +101,7 @@ def prepare(job, output):
         if hashlib.file_digest(handle, 'sha256').hexdigest() != baseline['model_sha256']:
             raise ValueError('Engine benchmark GGUF checksum mismatch')
     repo = job['source'].removeprefix('github.com/')
-    if repo not in {'ggml-org/llama.cpp', 'opensensenova/llama.cpp'}:
+    if repo not in {'ggml-org/llama.cpp', 'opensensenova/llama.cpp', 'ikawrakow/ik_llama.cpp'}:
         raise ValueError('Unknown llama.cpp build source')
     if runtime := baseline.get('runtime'):
         checkout = baseline['checkout']
