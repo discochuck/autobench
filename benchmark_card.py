@@ -199,6 +199,16 @@ def render_svg(card):
         buckets = buckets[:6]
         if buckets:
             compact_rendered = True
+            # Prominent A (Base) -> B (Candidate) comparison banner
+            cols_hdr = pp_sec.get('columns', [])
+            base_lbl = str(cols_hdr[0]).replace(' (before)', '').replace(' before', '') if len(cols_hdr) >= 1 else 'Baseline'
+            cand_lbl = str(cols_hdr[1]) if len(cols_hdr) >= 2 else 'Candidate'
+            rect(margin, y, content, 42, PANEL, 10, EDGE)
+            label(margin + 18, y + 27, f'BASE (A):  {base_lbl}', 15, MUTED, 700)
+            label(margin + content / 2, y + 27, '→', 18, SERIES[0], 700, 'middle')
+            label(margin + content - 18, y + 27, f'CANDIDATE (B):  {cand_lbl}', 15, INK, 700, 'end')
+            y += 56
+
             # 4-tile KPI strip
             short_dec_row = tg_sec['rows'][0] if tg_sec.get('rows') else None
             short_dec = _cand_val(short_dec_row['values']) if short_dec_row else None
