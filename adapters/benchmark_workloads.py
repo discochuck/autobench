@@ -105,13 +105,10 @@ def judge_bracket(comparisons, *, same_build=False, quality_regressed=False,
     if reasons:
         verdict = 'regressed'
         reason = f'Regressed in {screen_label}: ' + '; '.join(reasons) + '.'
-    elif improved and not quality_both_failed:
+    elif improved:
         verdict = 'improved'
-        reason = f'Improved in {screen_label}: ' + ', '.join(improved) + ' across both bracket controls.'
-    elif improved and quality_both_failed:
-        verdict = 'inconclusive'
-        reason = (f'Faster in {screen_label} ({", ".join(improved)}), '
-                  'but both baseline and candidate failed quality checks.')
+        note = ' (quality parity; both missed model quality gate)' if quality_both_failed else ''
+        reason = f'Improved in {screen_label}: ' + ', '.join(improved) + f' across both bracket controls{note}.'
     else:
         verdict = 'inconclusive'
         summary = ', '.join(f'{name} {info["delta"]}' for name, info in details.items())

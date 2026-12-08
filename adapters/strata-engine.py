@@ -148,8 +148,8 @@ def measure_arm(exe_path, model_path, tok, template, InklingDialect, *,
                 run_retrieval, arm_dir, extra_args):
     arm_dir.mkdir(parents=True, exist_ok=True)
     native_model = subprocess.check_output(['wslpath', '-w', str(model_path)], text=True).strip()
-    env = dict(os.environ, HIP_VISIBLE_DEVICES='1')
-    env['WSLENV'] = ':'.join(filter(None, [env.get('WSLENV'), 'HIP_VISIBLE_DEVICES/w']))
+    env = dict(os.environ, HIP_VISIBLE_DEVICES='1', STRATA_HIP_VMM='0')
+    env['WSLENV'] = ':'.join(filter(None, [env.get('WSLENV'), 'HIP_VISIBLE_DEVICES/w', 'STRATA_HIP_VMM/w']))
     sampler_ps = (
         r"Get-Counter -Counter '\GPU Adapter Memory(*)\Dedicated Usage' "
         r"-SampleInterval 1 -MaxSamples 7200 | ForEach-Object { "
