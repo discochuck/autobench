@@ -73,7 +73,8 @@ RUN --mount=type=cache,id=autobench-llama-ccache,target=/ccache \\
       -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES={examples_flag} -DLLAMA_BUILD_TOOLS=ON \\
       -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF \\
       -DCMAKE_BUILD_RPATH=/app -DCMAKE_INSTALL_RPATH=/app \\
-    && cmake --build /build --target llama-server -j {jobs}
+    && cmake --build /build --target llama-server -j {jobs} \\
+    && find /build -name '*.so*' -exec cp -Pn {{}} /build/bin/ \\;
 FROM {base_ref}
 RUN rm -f /app/libggml* /app/libllama* /app/libmtmd* /app/llama-server
 COPY --from=builder /build/bin/ /app/
