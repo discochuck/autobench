@@ -155,7 +155,7 @@ def render_svg(card):
     y = block(margin, y, card['title'], 38, content, INK, 700)
     y = block(margin, y, card['description'], 19, content, MUTED) + 19
 
-    # Visual summary: 02 Diverging Butterfly (left) + 07 Delta Heatmap (right)
+    # Visual summary: 4-tile KPI strip + 02 Diverging Butterfly (left) + 07 Delta Heatmap (right)
     def _delta_pct(vals, lower_is_better=False):
         if len(vals) < 2:
             return None
@@ -168,21 +168,24 @@ def render_svg(card):
         pct = ((base - c) / base * 100.0) if lower_is_better else ((c - base) / base * 100.0)
         return pct
 
+    def _cand_val(vals):
+        return vals[1] if len(vals) >= 2 and isinstance(vals[1], (int, float)) and not isinstance(vals[1], bool) and math.isfinite(vals[1]) else None
+
     sec_map = {s.get('title', '').lower(): s for s in card.get('sections', [])}
     pp_sec = sec_map.get('prefill')
     tg_sec = sec_map.get('decode')
     ttft_sec = sec_map.get('time to first token')
+    other_sec = sec_map.get('other measurements')
+    compact_rendered = False
     if pp_sec and tg_sec:
         pp_by_lbl = {r['label']: _delta_pct(r['values']) for r in pp_sec.get('rows', [])}
         tg_by_lbl = {r['label']: _delta_pct(r['values']) for r in tg_sec.get('rows', [])}
         ttft_by_lbl = {r['label']: _delta_pct(r['values'], lower_is_better=True) for r in (ttft_sec or {}).get('rows', [])}
-        # Deduplicate into compact bucket labels (e.g. 4K, 8K, 16K, 32K, 64K, 127K)
         buckets = []
         seen = set()
         for r in pp_sec.get('rows', []):
             lbl = r['label']
-            short = lbl.replace(',096 tokens', 'K').replace(',192 tokens', 'K').replace(',384 tokens', 'K')
-            short = short.replace(',768 tokens', 'K').replace(',536 tokens', 'K').replace(',048 tokens', 'K')
+            short = lbl
             digits = ''.join(ch for ch in lbl if ch.isdigit())
             if digits and int(digits) >= 1000:
                 short = f'{round(int(digits) / 1024)}K'
@@ -195,8 +198,38 @@ def render_svg(card):
                 buckets.append((short, pp_d, tg_d, ttft_by_lbl.get(lbl)))
         buckets = buckets[:6]
         if buckets:
+            compact_rendered = True
+            # 4-tile KPI strip
+            short_dec_row = tg_sec['rows'][0] if tg_sec.get('rows') else None
+            short_dec = _cand_val(short_dec_row['values']) if short_dec_row else None
+            short_dec_d = _delta_pct(short_dec_row['values']) if short_dec_row else None
+            pp_cands = [(_cand_val(r['values']), _delta_pct(r['values'])) for r in pp_sec.get('rows', []) if _cand_val(r['values']) is not None]
+            best_pp, best_pp_d = max(pp_cands, key=lambda t: t[0]) if pp_cands else (None, None)
+            startup_v, vram_v = None, None
+            for r in (other_sec or {}).get('rows', []):
+                rl = r['label'].lower()
+                if 'startup' in rl:
+                    startup_v = _cand_val(r['values'])
+                elif 'gpu peak' in rl or 'vram' in rl:
+                    vram_v = _cand_val(r['values'])
+            kpis = [
+                ('SHORT DECODE', f'{short_dec:.1f} tok/s' if short_dec else '—', f'{short_dec_d:+.1f}% vs base' if short_dec_d is not None else '', '#10b981' if (short_dec_d or 0) >= 0 else '#f43f5e'),
+                ('PEAK PREFILL', f'{best_pp:,.0f} tok/s' if best_pp else '—', f'{best_pp_d:+.1f}% vs base' if best_pp_d is not None else '', '#10b981' if (best_pp_d or 0) >= 0 else '#f43f5e'),
+                ('STARTUP', f'{startup_v:.2f} s' if startup_v is not None else '—', 'cold boot to ready', SERIES[0]),
+                ('PEAK VRAM', f'{vram_v / 1024:.2f} GiB' if vram_v is not None else '—', f'{vram_v:,.0f} MiB' if vram_v is not None else '', SERIES[0]),
+            ]
+            kpi_w = (content - 3 * 14) / 4
+            for i, (ktitle, kval, ksub, kcol) in enumerate(kpis):
+                kx = margin + i * (kpi_w + 14)
+                rect(kx, y, kpi_w, 86, PANEL, 12, EDGE)
+                label(kx + 18, y + 26, ktitle, 12, MUTED, 700)
+                label(kx + 18, y + 54, kval, 24, INK, 700)
+                if ksub:
+                    label(kx + 18, y + 74, ksub, 12, kcol, 600)
+            y += 102
+
             half = (content - 16) / 2
-            panel_h = 84 + len(buckets) * 34
+            panel_h = 84 + len(buckets) * 36
             lx, rx = margin, margin + half + 16
             rect(lx, y, half, panel_h, PANEL, 13, EDGE)
             rect(rx, y, half, panel_h, PANEL, 13, EDGE)
@@ -211,7 +244,7 @@ def render_svg(card):
             bar_max = (half / 2) - 92
             elements.append(f'<line x1="{cx}" y1="{y + 62}" x2="{cx}" y2="{y + panel_h - 14}" stroke="{RULE}" stroke-width="1.5"/>')
             for i, (short, pp_d, tg_d, _) in enumerate(buckets):
-                ry = y + 76 + i * 34
+                ry = y + 78 + i * 36
                 w_pp = max(3.0, abs(pp_d) / max_abs * bar_max)
                 w_tg = max(3.0, abs(tg_d) / max_abs * bar_max)
                 c_pp = '#10b981' if pp_d >= 0 else '#f43f5e'
@@ -240,7 +273,7 @@ def render_svg(card):
                     return '#f43f5e'
                 return '#334155'
             for i, (short, pp_d, tg_d, tt_d) in enumerate(buckets):
-                ry = y + 76 + i * 34
+                ry = y + 78 + i * 36
                 label(rx + 78, ry + 14, short, 13, INK, 700, 'end')
                 for j, val in enumerate((pp_d, tg_d, tt_d)):
                     hx = rx + 92 + j * col_w + 3
@@ -249,7 +282,8 @@ def render_svg(card):
                     label(hx + (col_w - 6) / 2, ry + 14, txt, 12, '#f8fafc', 700, 'middle')
 
             y += panel_h + 15
-    for section in card['sections']:
+
+    for section in ([] if compact_rendered else card['sections']):
         columns = section['columns']
         limit = max(1, min(6, int(section.get('columns_per_panel', 5))))
         for start in range(0, len(columns), limit):
