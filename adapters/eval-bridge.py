@@ -32,7 +32,7 @@ def _extract_metrics(raw_text, output_file=None):
             for task, vals in data['results'].items():
                 if isinstance(vals, dict):
                     for k, v in vals.items():
-                        if isinstance(v, (int, float)) and not k.endswith('_stderr'):
+                        if isinstance(v, (int, float)):
                             metrics[f'{task}/{k}'] = {'matched': round(float(v), 4)}
         else:
             for k, v in data.items():

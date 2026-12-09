@@ -141,10 +141,10 @@ class Watch:
                 'full_benchmark_headroom_passed':all(r['gpu_free'] >= 256*MIB for r in rows)}
 
 
-def streaming(tokens, count, watch):
+def streaming(tokens, count, watch, *, ignore_eos=False):
     watch.check()
     payload = dict(prompt=tokens, n_predict=count, temperature=0, seed=42,
-                   stream=True, cache_prompt=False, ignore_eos=False,
+                   stream=True, cache_prompt=False, ignore_eos=ignore_eos,
                    top_k=20, top_p=.95, min_p=0)
     req = urllib.request.Request(BASE + '/completion', data=json.dumps(payload).encode(),
                                  headers={'Content-Type':'application/json'})
@@ -314,7 +314,7 @@ class Experiment:
         short_ttft=statistics.median(r['ttft_s'] for r in short_samples)
         samples=[]
         for index,prompt in enumerate(self.panels):
-            row=streaming(prompt,192,self.watch)
+            row=streaming(prompt,192,self.watch,ignore_eos=True)
             if self.skill.looping(row['text']):
                 write(f'invalid-output-{label}-{index}.json',row)
                 raise InvalidOutput('Looping output in decode panel')

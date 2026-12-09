@@ -37,7 +37,7 @@ if running.strip() == 'true':
 command = [
     'docker', 'run', '--pull', 'never', '--rm', '--init', '-i', '--network', 'none',
     '--memory', '19g', '--memory-swap', '19g', '--device', '/dev/dxg',
-                       '--label', 'autobench.labflow-job=' + os.environ['LABFLOW_JOB'],
+                       '--label', 'labflow.job=' + os.environ['LABFLOW_JOB'],
     '-e', 'HSA_ENABLE_DXG_DETECTION=1',
     '-v', '/usr/lib/wsl/lib/libdxcore.so:/usr/lib/libdxcore.so:ro',
     '-v', f'{fixture}:{fixture}:ro', '-v', f'{engine}:/autobench-engine:ro',

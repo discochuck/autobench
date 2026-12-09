@@ -651,7 +651,7 @@ class TemplatesStagingAndGCTests(unittest.TestCase):
                 'profile': {
                     'eval_cmd': [
                         autobench.sys.executable, '-c',
-                        'import json; print(json.dumps({"results": {"gsm8k": {"exact_match": 0.85}}}))',
+                        'import json; print(json.dumps({"results": {"gsm8k": {"exact_match": 0.85, "exact_match_stderr": 0.02}}}))',
                     ],
                 },
             }))
@@ -659,6 +659,16 @@ class TemplatesStagingAndGCTests(unittest.TestCase):
             autobench.subprocess.run([autobench.sys.executable, str(bridge), str(job_file), str(out)], check=True)
             res = json.loads((out / 'result.json').read_text())
             self.assertEqual(res['metrics']['gsm8k/exact_match']['matched'], 0.85)
+            self.assertEqual(res['metrics']['gsm8k/exact_match_stderr']['matched'], 0.02)
+
+        from harness.bench_prompts import document
+        d1, c1 = document(200, seed=7)
+        d2, c2 = document(200, seed=7)
+        self.assertEqual(d1, d2)
+        self.assertEqual(c1, c2)
+        from adapters.benchmark_workloads import quality_suite_passed
+        self.assertTrue(quality_suite_passed({'status': 'not_measured', 'retrieval': [{'passed': True}]}))
+        self.assertFalse(quality_suite_passed({'status': 'not_measured', 'retrieval': [{'passed': False}]}))
 
 
 if __name__ == '__main__':

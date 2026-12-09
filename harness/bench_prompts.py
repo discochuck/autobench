@@ -114,7 +114,7 @@ def document(tokens, seed, needles=3):
     for i, c in enumerate(codes):
         pos = int(n_words * (i + 1) / (needles + 1))
         words.insert(pos, f". The secret code number {i + 1} is {c}. ")
-    head = f"[doc {seed}-{time.time_ns()}] "  # defeats prefix caching
+    head = f"[doc {seed}] "  # deterministic; cache_prompt=false + cache_n==0 prevent prefix reuse
     q = "\n\nList every secret code number and its value that appears in the document above. Answer only with the codes."
     return head + " ".join(words) + q, codes
 

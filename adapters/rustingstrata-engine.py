@@ -272,10 +272,11 @@ def run(job, output):
         nonlocal probe_proc, watch
         subprocess.run(['docker', 'rm', '-f', sensor_name], stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, check=False)
+        label_args = ['--label', 'labflow.job=' + os.environ['LABFLOW_JOB']] if os.environ.get('LABFLOW_JOB') else []
         rocm_gguf.command(
             'docker', 'run', '--pull', 'never', '-d', '--name', sensor_name,
             '--network', 'none', '--memory', '2g', '--device', '/dev/dxg',
-            '--label', 'autobench.labflow-job=' + os.environ['LABFLOW_JOB'],
+            *label_args,
             '-e', 'HSA_ENABLE_DXG_DETECTION=1',
             '-v', '/usr/lib/wsl/lib/libdxcore.so:/usr/lib/libdxcore.so:ro',
             '-v', f'{output}:/models/{output.name}:ro',
@@ -298,10 +299,11 @@ def run(job, output):
         memory_start = len(watch.samples)
         started = time.time()
         t_boot = time.monotonic()
+        label_args = ['--label', 'labflow.job=' + os.environ['LABFLOW_JOB']] if os.environ.get('LABFLOW_JOB') else []
         cmd = [
             'docker', 'run', '--pull', 'never', '-d', '--name', cand_name,
             '--memory', '19g', '--memory-swap', '19g', '--device', '/dev/dxg',
-            '--label', 'autobench.labflow-job=' + os.environ['LABFLOW_JOB'],
+            *label_args,
             '-e', 'HSA_ENABLE_DXG_DETECTION=1',
             '-e', 'LD_LIBRARY_PATH=/opt/rocm/lib',
             '-v', '/usr/lib/wsl/lib/libdxcore.so:/usr/lib/libdxcore.so:ro',
@@ -421,9 +423,9 @@ def run(job, output):
             write(output / 'progress.json', {'stage': 'screening', 'last': label, 'completed_runs': len(rows)})
 
         before, candidate, after = rows
-        quality = {'baseline': {'passed': 1, 'scored': 1, 'retrieval': before['retrieval']}}
+        quality = {'baseline': {'status': 'not_measured', 'retrieval': before['retrieval']}}
         if not same_build:
-            quality['candidate'] = {'passed': 1, 'scored': 1, 'retrieval': candidate['retrieval']}
+            quality['candidate'] = {'status': 'not_measured', 'retrieval': candidate['retrieval']}
         write(output / 'quality.json', quality)
 
         measured = [

@@ -427,10 +427,10 @@ def run(job, output):
 
         before, candidate, after = rows
         quality = {
-            'baseline': {'passed': 1, 'scored': 1, 'retrieval': before['retrieval']},
+            'baseline': {'status': 'not_measured', 'retrieval': before['retrieval']},
         }
         if not same_build:
-            quality['candidate'] = {'passed': 1, 'scored': 1, 'retrieval': candidate['retrieval']}
+            quality['candidate'] = {'status': 'not_measured', 'retrieval': candidate['retrieval']}
         write(output / 'quality.json', quality)
 
         measured = [

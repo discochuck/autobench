@@ -157,7 +157,7 @@ def text_quality(experiment, bench, output, role):
             ['docker', 'run', '--pull', 'never', '--rm', '-i', '--network', 'none',
              '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
              '--pids-limit', '32', '--memory', '128m', '--cpus', '1',
-             '--label', 'autobench.labflow-job=' + os.environ['LABFLOW_JOB'],
+             '--label', 'labflow.job=' + os.environ['LABFLOW_JOB'],
              '--entrypoint', '/usr/bin/timeout', image, '20', 'python3', '-I', '-'],
             input=code + '\n\n' + tests + "\nprint('AUTOBENCH_REPAIR_PASS')\n",
             capture_output=True, text=True, timeout=30,
@@ -376,7 +376,7 @@ def run(job, output):
         def create(self, name, args, entrypoint, port=False):
             command = ['docker', 'run', '--pull', 'never', '-d', '--name', name,
                        '--memory', '19g', '--memory-swap', '19g', '--device', '/dev/dxg',
-                       '--label', 'autobench.labflow-job=' + os.environ['LABFLOW_JOB'],
+                       '--label', 'labflow.job=' + os.environ['LABFLOW_JOB'],
                        '-e', 'HSA_ENABLE_DXG_DETECTION=1',
                        '-v', '/usr/lib/wsl/lib/libdxcore.so:/usr/lib/libdxcore.so:ro',
                        '-v', f'{output}:/models/{output.name}:ro']
@@ -444,7 +444,7 @@ def run(job, output):
             def decode_panel():
                 rows = []
                 for index, prompt in enumerate(self.panels, 1):
-                    row = stream(prompt, decode_tokens, self.watch)
+                    row = decode(prompt, decode_tokens, self.watch, ignore_eos=True)
                     if self.skill.looping(row['text']):
                         raise bench.InvalidOutput(f'Looping output in {label} sample {index}')
                     rows.append(row)

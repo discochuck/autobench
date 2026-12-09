@@ -40,8 +40,12 @@ def baseline_spread(rows, metrics):
 
 
 def quality_suite_passed(suite):
+    if suite.get('status') == 'not_measured':
+        repair_ok = True
+    else:
+        repair_ok = suite.get('passed') == suite.get('scored')
     return (
-        suite.get('passed') == suite.get('scored')
+        repair_ok
         and all(check.get('passed') for check in suite.get('retrieval', []))
         and ('glb' not in suite or suite['glb'].get('passed') is True)
     )
