@@ -137,8 +137,11 @@ def _windows_env(ctx: int, models_win: str) -> dict[str, str]:
 
 
 def _kill_windows_ollama() -> None:
+    taskkill = shutil.which('taskkill.exe') or '/mnt/c/Windows/System32/taskkill.exe'
+    if not Path(taskkill).is_file():
+        return
     subprocess.run(
-        ['taskkill.exe', '/F', '/IM', 'ollama.exe'],
+        [taskkill, '/F', '/IM', 'ollama.exe'],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
 
