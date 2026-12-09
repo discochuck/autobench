@@ -28,7 +28,7 @@ from autobench import write
 from benchmark_workloads import judge_gguf_screen
 from harness import rocm_gguf
 
-ROUTER = os.environ.get('AUTOBENCH_ROUTER_CONTAINER', 'omarchy-amd-llm-server-1')
+ROUTER = os.environ.get('AUTOBENCH_ROUTER_CONTAINER', '')
 SENSOR_IMAGE = 'sha256:ae608f9d76101704c6b0f0e5f915c2f3ccacde71feb584e1ead6d3076fcf203c'
 PORT = 11439
 WIN_CACHE_ROOT = Path('/mnt/c/Users/chuck/ollama-bench')
