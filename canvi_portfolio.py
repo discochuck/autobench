@@ -272,7 +272,7 @@ def collect_portfolio_data() -> dict[str, Any]:
         measurements, startup_s, vram_mib = parse_measurements_from_bm(latest_dir / "benchmark-metrics.json", tuned) if latest_dir else ([], None, None)
         err_msg = extract_error_line(latest_dir, summary) if state in ("failed", "regressed") else ""
 
-        if state == "failed" and len(recent_failures) < 6:
+        if state == "failed" and age_s < 86400 and len(recent_failures) < 4:
             recent_failures.append({
                 "id": jid[:8],
                 "engine": eng_name,
@@ -311,15 +311,16 @@ def collect_portfolio_data() -> dict[str, Any]:
             "result": "Scored" if measurements else state.capitalize(),
         })
 
-    # Prioritize Qwen3.5-9B first, then Inkling-2, then 27B models
-    def model_rank(m: dict[str, Any]) -> tuple[int, str]:
-        if "Qwen3.5-9B" in m["name"]:
-            return (0, m["name"])
+    # Prioritize Qwen3.5-9B-Q4_K_M first, then models with the most scored runs
+    def model_rank(m: dict[str, Any]) -> tuple[int, int, str]:
+        scored_n = sum(1 for a in m["attempts"] if a["measurements"])
+        if m["name"] == "Qwen3.5-9B-Q4_K_M.gguf":
+            return (0, -scored_n, m["name"])
         if "Inkling-2-Mini" in m["name"]:
-            return (1, m["name"])
-        return (2, m["name"])
+            return (1, -scored_n, m["name"])
+        return (2 if scored_n else 3, -scored_n, m["name"])
 
-    models = sorted(models_map.values(), key=model_rank)
+    models = [m for m in sorted(models_map.values(), key=model_rank) if any(a["measurements"] for a in m["attempts"])]
     for m in models:
         m["attempts"].sort(key=lambda a: (0 if a["measurements"] else 1, -(next((x["decode_tok_s"] or 0 for x in a["measurements"] if x["band"] == "4K"), 0))))
 
@@ -462,12 +463,6 @@ footer { margin: 18px 3px 0; font-size: .82rem; color: var(--dim); }
   </dl>
 </header>
 
-<section id="liveSection" style="display:none" aria-labelledby="live-heading">
-  <h2 id="live-heading">Active pipeline &amp; recent errors</h2>
-  <p class="muted" id="liveSub"></p>
-  <div class="status-list" id="liveList"></div>
-</section>
-
 <section aria-labelledby="featured-heading">
   <h2 id="featured-heading">Qwen3.5-9B from 4K to 128K</h2>
   <p class="muted" id="featuredSub">Q4_K_M · ggml-org/llama.cpp v1.1.1 (matched &amp; tuned) vs RustingStrata crossover</p>
@@ -499,10 +494,16 @@ footer { margin: 18px 3px 0; font-size: .82rem; color: var(--dim); }
     <label class="band-control">Input workload<select id="band"></select></label>
   </div>
   <div id="comparison" aria-live="polite"></div>
-  <details id="history" open>
+  <details id="history">
     <summary>Attempt history &amp; error diagnostics for this model</summary>
     <div id="attempts" class="table-wrap"></div>
   </details>
+</section>
+
+<section id="liveSection" style="display:none" aria-labelledby="live-heading">
+  <h2 id="live-heading">Active pipeline &amp; recent errors</h2>
+  <p class="muted" id="liveSub"></p>
+  <div class="status-list" id="liveList"></div>
 </section>
 
 <footer>
@@ -545,7 +546,8 @@ const badge = v => {
 const table = (headers, rows, caption) =>
   `<table class="explore-table"><caption style="position:absolute;left:-9999px">${esc(caption)}</caption><thead><tr>${headers.map(h => `<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
 
-byId('kicker').textContent = `Autobench portfolio · ${data.date_label} · ${data.host}`;
+const activeTxt = data.active_jobs?.length ? ` · Live: ${data.active_jobs[0].engine} (${data.active_jobs[0].stage})` : '';
+byId('kicker').textContent = `Autobench portfolio · ${data.date_label} · ${data.host}${activeTxt}`;
 byId('subtitle').textContent = `4K–128K matched & tuned A/B probes on ${data.gpu}`;
 byId('modelCount').textContent = data.models.length;
 const scoredPairs = data.models.reduce((acc, m) => acc + m.attempts.filter(a => a.measurements.length).length, 0);
