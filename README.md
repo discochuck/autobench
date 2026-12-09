@@ -13,8 +13,9 @@ Autobench watches GitHub releases and Hugging Face repos, builds matched baselin
 
 | Component | Supported Out of the Box |
 | --- | --- |
-| **Engines** | `llama.cpp` (`ggml-org/llama.cpp`, `opensensenova/llama.cpp`, `ikawrakow/ik_llama.cpp`), `prismml-eng/llama.cpp`, `Strata`, `RustingStrata`, `Project Maya`, plus OpenAI-compatible `/v1/chat/completions` endpoints (`adapters/openai-http.py`) |
-| **Backends** | `rocm` (native Linux and WSL2 `/dev/dxg`), `cuda`, `vulkan` via `harness/backends.py` (Metal is recognized in config; Docker GPU passthrough is Linux/WSL only) |
+| **Platforms** | **Linux**, **WSL2**, **macOS** (Apple Silicon Metal), and **Windows** (native CUDA/Vulkan/HIP or Docker) — pure Python 3.11+ stdlib |
+| **Engines** | `llama.cpp` (Docker or **Docker-free native** `adapters/native-llama.py`), `prismml-eng/llama.cpp`, `opensensenova/llama.cpp`, `ikawrakow/ik_llama.cpp`, `Strata`, `RustingStrata`, `Project Maya`, plus OpenAI-compatible `/v1/chat/completions` endpoints (`adapters/openai-http.py`) |
+| **Backends** | `rocm` (Linux & WSL2), `cuda` (Linux & Windows), `vulkan` (Linux & Windows), `metal` (macOS native) |
 | **Suites & Evals** | Executable declarative `suites/*.toml` (`speed-128k`, `coding-quick`, `niah`, `tool-calling`), KLD corpus (`suites/kld-corpus.txt`), and `adapters/eval-bridge.py` (`lm-eval`, `evalplus`) |
 | **Tracking Modes** | `release` (default: semver `v1.x.y`), `builds` (opt-in `bNNNN` tags), `minor`, `major`, `commits` |
 | **GPU Lease Model** | **Standalone (`LocalLease`)** with flock, VRAM preflight, daily-driver detection, optional `--pause-server` + `autobench recover`; or **optional [Labflow](https://github.com/discochuck/labflow)** via protocol v1 (`labflow version --json`) with graceful fallback to local mode |
@@ -31,11 +32,15 @@ When installed as a package, Autobench defaults to XDG paths (`~/.config/autoben
 ## Quickstart
 
 ```sh
+# Docker-free native A/B on macOS (Metal), Windows (llama-server.exe), Linux, or WSL:
+autobench ab <old-ref> <new-ref> --model /path/to/model.gguf \
+  --baseline-bin /path/to/old/llama-server --candidate-bin /path/to/new/llama-server
+
+# Watcher / queue workflow:
 cp sources.example.toml sources.toml
 autobench --config sources.toml validate
 autobench profiles
 autobench calibrate llama.cpp --blocks 2
-autobench ab <old-ref> <new-ref> --model /path/to/model.gguf --suite speed-128k
 ```
 
 ## Context and Timing Method

@@ -36,7 +36,7 @@ def detect_platform(
     path_exists: Callable[[str], bool] | None = None,
     which: Callable[[str], str | None] | None = None,
 ) -> str:
-    """Return one of: 'wsl', 'linux-amd', 'linux-nvidia', 'linux', 'darwin', 'other'."""
+    """Return one of: 'wsl', 'windows', 'darwin', 'linux-amd', 'linux-nvidia', 'linux', 'other'."""
     u = uname or platform.uname()
     e = env if env is not None else os.environ
     exists = path_exists or os.path.exists
@@ -44,6 +44,8 @@ def detect_platform(
 
     if u.system == 'Darwin':
         return 'darwin'
+    if u.system == 'Windows':
+        return 'windows'
     if u.system != 'Linux':
         return 'other'
     if e.get('WSL_DISTRO_NAME') or 'microsoft' in u.release.lower() or exists('/dev/dxg'):
@@ -148,7 +150,7 @@ def collect_environment(
             'vbios': 'unavailable: not probed',
             'driver_version': 'unavailable: not probed',
             'runtime': 'unavailable: not probed',
-            'is_display': kind == 'wsl',
+            'is_display': kind in ('wsl', 'windows', 'darwin'),
             'power_limit': 'unavailable: not readable',
             'tuning_profile': 'unavailable: not readable',
         },
@@ -164,21 +166,41 @@ def collect_environment(
     dk_out, dk_err = _safe_run(['docker', 'version', '--format', '{{.Server.Version}}'], run, timeout=5.0)
     env_block['container_runtime_version'] = dk_out if dk_out else f'unavailable: {dk_err}'
 
-    if kind == 'wsl':
-        # WSL version
-        wsl_out, wsl_err = _safe_run(['wsl.exe', '--version'], run, timeout=5.0)
-        if wsl_out:
-            cleaned = wsl_out.replace('\x00', '').strip()
-            first = next((ln.strip() for ln in cleaned.splitlines() if 'wsl' in ln.lower()), cleaned.splitlines()[0])
-            env_block['wsl_version'] = first
-            win_line = next((ln.strip() for ln in cleaned.splitlines() if 'windows' in ln.lower()), None)
-            if win_line:
-                env_block['os_build'] = win_line
+    if kind in ('wsl', 'windows'):
+        if kind == 'wsl':
+            # WSL version
+            wsl_out, wsl_err = _safe_run(['wsl.exe', '--version'], run, timeout=5.0)
+            if wsl_out:
+                cleaned = wsl_out.replace('\x00', '').strip()
+                first = next((ln.strip() for ln in cleaned.splitlines() if 'wsl' in ln.lower()), cleaned.splitlines()[0])
+                env_block['wsl_version'] = first
+                win_line = next((ln.strip() for ln in cleaned.splitlines() if 'windows' in ln.lower()), None)
+                if win_line:
+                    env_block['os_build'] = win_line
+            else:
+                env_block['wsl_version'] = f'unavailable: {wsl_err}'
+            powercfg_exe = '/mnt/c/Windows/System32/powercfg.exe'
         else:
-            env_block['wsl_version'] = f'unavailable: {wsl_err}'
+            env_block['os_build'] = u.version or 'unavailable: unknown'
+            env_block['wsl_version'] = 'n/a (native windows)'
+            powercfg_exe = 'powercfg.exe'
+            cpu_out, _ = _safe_run(
+                ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                 '(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)'],
+                run, timeout=10.0,
+            )
+            if cpu_out:
+                env_block['cpu'] = cpu_out.splitlines()[0].strip()
+            ram_out, _ = _safe_run(
+                ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                 '(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory'],
+                run, timeout=10.0,
+            )
+            if ram_out and ram_out.strip().isdigit():
+                env_block['ram_bytes'] = int(ram_out.strip())
 
         # Power scheme
-        pwr_out, pwr_err = _safe_run(['/mnt/c/Windows/System32/powercfg.exe', '/getactivescheme'], run, timeout=10.0)
+        pwr_out, pwr_err = _safe_run([powercfg_exe, '/getactivescheme'], run, timeout=10.0)
         env_block['power_plan'] = pwr_out if pwr_out else f'unavailable: {pwr_err}'
 
         # GPU + displays via Win32_VideoController
@@ -200,7 +222,7 @@ def collect_environment(
                     if primary.get('AdapterRAM'):
                         env_block['gpu']['vram_total'] = int(primary['AdapterRAM'])
                     env_block['gpu']['is_display'] = bool(displays) or True
-                    env_block['gpu']['tuning_profile'] = 'unknown (not readable from WSL)'
+                    env_block['gpu']['tuning_profile'] = 'unknown (not readable from WMI)'
             except (ValueError, KeyError, TypeError) as exc:
                 env_block['gpu']['name'] = f'unavailable: parse error ({exc})'
         else:
@@ -219,6 +241,40 @@ def collect_environment(
         else:
             env_block['tdr_delay_s'] = f'unavailable: {reg_err}'
             env_block['tdr_level'] = f'unavailable: {reg_err}'
+
+    elif kind == 'darwin':
+        ver_out, _ = _safe_run(['sw_vers', '-productVersion'], run, timeout=5.0)
+        bld_out, _ = _safe_run(['sw_vers', '-buildVersion'], run, timeout=5.0)
+        env_block['os_build'] = f'macOS {ver_out} ({bld_out})' if ver_out else (u.version or 'unavailable: sw_vers')
+        cpu_out, _ = _safe_run(['sysctl', '-n', 'machdep.cpu.brand_string'], run, timeout=5.0)
+        if cpu_out:
+            env_block['cpu'] = cpu_out.splitlines()[0].strip()
+        mem_out, _ = _safe_run(['sysctl', '-n', 'hw.memsize'], run, timeout=5.0)
+        if mem_out and mem_out.strip().isdigit():
+            env_block['ram_bytes'] = int(mem_out.strip())
+            env_block['gpu']['vram_total'] = int(mem_out.strip())
+        pwr_out, pwr_err = _safe_run(['pmset', '-g', 'batt'], run, timeout=5.0)
+        env_block['power_plan'] = pwr_out.splitlines()[0].strip() if pwr_out else f'unavailable: {pwr_err}'
+        sp_out, sp_err = _safe_run(['system_profiler', 'SPDisplaysDataType', '-json'], run, timeout=15.0)
+        if sp_out:
+            try:
+                sp_data = json.loads(sp_out).get('SPDisplaysDataType') or []
+                if sp_data:
+                    card = sp_data[0]
+                    env_block['gpu']['name'] = card.get('sppci_model') or 'Apple GPU'
+                    env_block['gpu']['runtime'] = card.get('spdisplays_mtlgfw') or 'metal'
+                    env_block['gpu']['driver_version'] = env_block['os_build']
+                    env_block['gpu']['is_display'] = True
+                    displays = []
+                    for d in card.get('spdisplays_ndrvs') or []:
+                        res = d.get('_spdisplays_resolution') or d.get('spdisplays_resolution')
+                        if res:
+                            displays.append({'resolution': str(res), 'refresh_hz': None})
+                    env_block['displays'] = displays
+            except (ValueError, KeyError, TypeError) as exc:
+                env_block['gpu']['name'] = f'unavailable: parse error ({exc})'
+        else:
+            env_block['gpu']['name'] = f'unavailable: {sp_err}'
 
     elif kind == 'linux-nvidia':
         nv_out, nv_err = _safe_run(

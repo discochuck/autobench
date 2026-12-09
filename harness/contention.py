@@ -423,6 +423,49 @@ def should_rerun_invalid_arm(attempts_so_far: int, *, max_reruns: int = 2) -> bo
     return attempts_so_far <= max_reruns
 
 
+def sample_macos_memory(*, runner: Runner | None = None) -> dict[str, Any]:
+    """Read macOS unified memory availability and thermal speed limit via vm_stat/sysctl/pmset."""
+    run = runner or _default_runner
+    out: dict[str, Any] = {}
+    try:
+        mem_p = run(['sysctl', '-n', 'hw.memsize'], timeout=5.0)
+        vm_p = run(['vm_stat'], timeout=5.0)
+        if mem_p.returncode == 0 and vm_p.returncode == 0 and mem_p.stdout.strip().isdigit():
+            tot_b = int(mem_p.stdout.strip())
+            vm_txt = vm_p.stdout
+            ps_m = re.search(r'page size of (\d+) bytes', vm_txt)
+            page_sz = int(ps_m.group(1)) if ps_m else 16384
+            pages: dict[str, int] = {}
+            for ln in vm_txt.splitlines():
+                if ':' in ln:
+                    k, v = ln.split(':', 1)
+                    num = v.strip().rstrip('.')
+                    if num.isdigit():
+                        pages[k.strip().lower()] = int(num)
+            free_pages = pages.get('pages free', 0) + pages.get('pages inactive', 0) + pages.get('pages speculative', 0)
+            wired_pages = pages.get('pages wired down', 0)
+            tot_mib = round(tot_b / MIB, 2)
+            free_mib = round((free_pages * page_sz) / MIB, 2)
+            out.update(
+                vram_total_mib=tot_mib,
+                vram_free_mib=free_mib,
+                vram_used_mib=round(max(0.0, tot_mib - free_mib), 2),
+                wired_mib=round((wired_pages * page_sz) / MIB, 2),
+                unified_memory=True,
+            )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    try:
+        th_p = run(['pmset', '-g', 'therm'], timeout=5.0)
+        if th_p.returncode == 0:
+            m = re.search(r'CPU_Speed_Limit\s*=\s*(\d+)', th_p.stdout)
+            if m:
+                out['cpu_speed_limit_pct'] = int(m.group(1))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return out
+
+
 class WslContentionSampler:
     """Persistent PowerShell WDDM counter loop for WSL (injectable Popen for tests)."""
 
@@ -489,3 +532,6 @@ class WslContentionSampler:
         if self._thread is not None:
             self._thread.join(timeout=3)
         return list(self.samples)
+
+
+WindowsContentionSampler = WslContentionSampler

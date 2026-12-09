@@ -159,9 +159,11 @@ class LeaseIntegrationTests(unittest.TestCase):
             # 2) With fake labflow shim on PATH
             shim_dir = root / 'bin'
             shim_dir.mkdir()
-            shim = shim_dir / 'labflow'
+            shim = shim_dir / ('labflow.py' if sys.platform == 'win32' else 'labflow')
             shim.write_text(FAKE_LABFLOW_SHIM)
             shim.chmod(0o755)
+            if sys.platform == 'win32':
+                (shim_dir / 'labflow.cmd').write_text(f'@"{sys.executable}" "{shim}" %*\r\n')
             st_lf = root / 'state_lf'
             st_lf.mkdir()
             db2 = autobench.open_db(st_lf / 'state.sqlite')
@@ -176,7 +178,7 @@ class LeaseIntegrationTests(unittest.TestCase):
                 }]
             }
             autobench.observe(db2, 'github.com/team/engine', [{'revision': 'b' * 40, 'label': 'v2.0.0'}], cfg2)
-            with patch.dict(os.environ, {'PATH': f'{shim_dir}:{os.environ.get("PATH", "")}'}), \
+            with patch.dict(os.environ, {'PATH': f'{shim_dir}{os.pathsep}{os.environ.get("PATH", "")}'}), \
                  patch('autobench._collect_environment', return_value={'platform_kind': 'linux'}):
                 autobench.run_job(db2, st_lf)
             run_dir2 = next(st_lf.glob('runs/*/*'))

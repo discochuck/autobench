@@ -107,7 +107,9 @@ class QueueTests(unittest.TestCase):
             autobench.run_job(self.db, self.state)
         report, = self.state.glob('runs/*/*/REPORT.md')
         self.assertIn('| decode | 20 | — | 23 |', report.read_text())
-        self.assertTrue((report.parent / 'benchmark.png').read_bytes().startswith(b'\x89PNG'))
+        self.assertIn('<svg', (report.parent / 'benchmark.svg').read_text())
+        if autobench.shutil.which('rsvg-convert'):
+            self.assertTrue((report.parent / 'benchmark.png').read_bytes().startswith(b'\x89PNG'))
         card = json.loads((report.parent / 'benchmark-metrics.json').read_text())
         self.assertEqual(card['sections'][0]['rows'][0]['values'], [20, 23])
         self.assertEqual(self.db.execute('SELECT state FROM jobs').fetchone()[0], 'improved')

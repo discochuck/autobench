@@ -1903,7 +1903,14 @@ def cmd_ab(args, *, state=None, runner=None, lease_factory=None):
 
     suite_def = load_suite(args.suite)
     pkg_dir = Path(__file__).resolve().parent
-    adapter_cmd = list(args.adapter) if args.adapter else [sys.executable, str(pkg_dir / 'adapters' / 'gguf-model.py'), 'run']
+    baseline_bin = getattr(args, 'baseline_bin', None)
+    candidate_bin = getattr(args, 'candidate_bin', None)
+    if args.adapter:
+        adapter_cmd = list(args.adapter)
+    elif baseline_bin:
+        adapter_cmd = [sys.executable, str(pkg_dir / 'adapters' / 'native-llama.py')]
+    else:
+        adapter_cmd = [sys.executable, str(pkg_dir / 'adapters' / 'gguf-model.py'), 'run']
 
     profile = {
         'source': args.repo,
@@ -1912,6 +1919,8 @@ def cmd_ab(args, *, state=None, runner=None, lease_factory=None):
         'use_labflow': bool(args.use_labflow),
         'pause_server': bool(args.pause_server),
         'fixture': str(model_path),
+        'baseline_bin': str(Path(baseline_bin).expanduser().resolve()) if baseline_bin else None,
+        'candidate_bin': str(Path(candidate_bin).expanduser().resolve()) if candidate_bin else None,
         'context_size': int(args.context_size or suite_def.get('context_size', 131072)),
         'prefill_lengths': suite_def.get('prefill_lengths', [4096, 32768]),
         'context_decode_tokens': int(suite_def.get('context_decode_tokens', 128)),
@@ -2099,6 +2108,8 @@ def main():
     p_ab.add_argument('--timeout', type=float, default=14400)
     p_ab.add_argument('--pause-server', action='store_true')
     p_ab.add_argument('--use-labflow', action='store_true')
+    p_ab.add_argument('--baseline-bin', default=None, help='Path to native baseline llama-server binary (Docker-free: macOS/Windows/Linux)')
+    p_ab.add_argument('--candidate-bin', default=None, help='Path to native candidate llama-server binary (Docker-free)')
     p_ab.add_argument('--adapter', nargs='+', default=None, help='Override adapter command')
 
     p_cal = sub.add_parser('calibrate', help='Queue an A/A calibration run to populate the noise registry')
