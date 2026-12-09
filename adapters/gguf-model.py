@@ -22,6 +22,9 @@ from autobench import candidates, digest, stage_model, write
 from benchmark_workloads import (
     Checkpoints, REPAIR_TASKS, baseline_spread, judge_gguf_screen, percentile, quality_suite_passed,
 )
+from harness.effective_config import (
+    compare_effective_configs, explicit_perf_flags, parse_effective_config, parse_system_info,
+)
 
 HARNESS = HERE.parent / 'harness'
 
@@ -436,6 +439,19 @@ def run(job, output):
             started = time.time()
             memory_start = len(self.watch.samples)
             startup = self.start(config)
+            props = {}
+            startup_log = ''
+            try:
+                props = bench.api('/props')
+            except Exception:
+                pass
+            try:
+                lp = subprocess.run(['docker', 'logs', bench.CANDIDATE], capture_output=True, text=True, timeout=15)
+                startup_log = lp.stdout + lp.stderr
+            except Exception:
+                pass
+            effective_cfg = parse_effective_config(props, startup_log, requested_args=config.get('args'))
+            sys_info = parse_system_info(startup_log)
             self.prepare()
             stream(self.panels[0], 32, self.watch)
             stream(self.short, 8, self.watch)
@@ -505,6 +521,7 @@ def run(job, output):
                 'samples': samples, 'short_samples': ttft,
                 'ttft_short_s': statistics.median(r['ttft_s'] for r in ttft), 'prefills': prefills,
                 'power_scheme': power, 'memory': memory, 'ok': True,
+                'effective_config': effective_cfg, 'system_info': sys_info,
             }
             self.rows.append(row)
             with (output / 'ledger.jsonl').open('a') as ledger:
@@ -559,8 +576,8 @@ def run(job, output):
     experiment.draft_model = profile.get('draft_model')
     args = ['--ctx-size', str(bench.CTX), '--parallel', '1', '--jinja',
             '--slots', '--host', '0.0.0.0', '--port', '8080',
-            '--n-gpu-layers', str(profile['gpu_layers']), '--batch-size', '512',
-            '--ubatch-size', '256', '--fit', 'off',
+            '--n-gpu-layers', str(profile['gpu_layers']), '--fit', 'off',
+            *explicit_perf_flags(profile),
             *profile.get('default_engine_flags', []), *profile.get('engine_flags', [])]
     configurations = {name: {'name': name, 'args': ['--model', name, *args]} for name in models}
     write(output / 'environment.json', {'images': images, 'runtimes': runtimes, 'configurations': configurations,
@@ -615,10 +632,27 @@ def run(job, output):
         verdict, reason, verdict_details = judge_gguf_screen(
             before, candidate, after, prefill_lengths, same_build=same_build, context_size=bench.CTX,
         )
+        eff_match, eff_diffs = compare_effective_configs(
+            before.get('effective_config') or {},
+            candidate.get('effective_config') or {},
+        )
+        if not eff_match:
+            verdict = 'blocked'
+            diff_summary = ', '.join(
+                f"{d['key']} ({d['baseline']} -> {d['candidate']})" for d in eff_diffs
+            )
+            reason = f'Blocked: effective server config differed between arms: {diff_summary}'
         result = {
             'verdict': verdict, 'metrics': metrics, 'reused_probe_sets': checkpoints.reused,
             'screening_tier': 'short' if short else 'full',
             'reason': reason, 'verdict_details': verdict_details,
+            'config': {
+                'requested_args': configurations['candidate']['args'],
+                'effective': candidate.get('effective_config') or {},
+                'baseline_effective': before.get('effective_config') or {},
+                'effective_match': eff_match,
+                'diffs': eff_diffs,
+            },
         }
         if same_build:
             result['baseline_spread'] = baseline_spread((before, candidate, after), measured)
