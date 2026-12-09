@@ -128,12 +128,9 @@ def _windows_env(ctx: int, models_win: str) -> dict[str, str]:
         'OLLAMA_KV_CACHE_TYPE': 'q4_0',
         'OLLAMA_CONTEXT_LENGTH': str(ctx),
         'OLLAMA_VULKAN': '0',
-        'HIP_VISIBLE_DEVICES': os.environ.get('AUTOBENCH_WIN_HIP_DEVICE', '1'),
-        'ROCR_VISIBLE_DEVICES': os.environ.get('AUTOBENCH_WIN_HIP_DEVICE', '1'),
         'WSLENV': ':'.join([
             'OLLAMA_HOST', 'OLLAMA_MODELS', 'OLLAMA_FLASH_ATTENTION',
             'OLLAMA_KV_CACHE_TYPE', 'OLLAMA_CONTEXT_LENGTH', 'OLLAMA_VULKAN',
-            'HIP_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES',
         ]),
     })
     return env
