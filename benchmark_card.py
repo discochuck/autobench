@@ -154,7 +154,135 @@ def render_svg(card):
     y = block(margin, 32, card['kicker'].upper(), 15, content, SERIES[0], 700) + 6
     y = block(margin, y, card['title'], 38, content, INK, 700)
     y = block(margin, y, card['description'], 19, content, MUTED) + 19
-    for section in card['sections']:
+
+    # Visual summary: 4-tile KPI strip + 02 Diverging Butterfly (left) + 07 Delta Heatmap (right)
+    def _delta_pct(vals, lower_is_better=False):
+        if len(vals) < 2:
+            return None
+        b_vals = [vals[0]] + ([vals[2]] if len(vals) >= 3 and isinstance(vals[2], (int, float)) else [])
+        b_vals = [v for v in b_vals if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0]
+        c = vals[1]
+        if not b_vals or not isinstance(c, (int, float)) or isinstance(c, bool) or not math.isfinite(c) or c <= 0:
+            return None
+        base = sum(b_vals) / len(b_vals)
+        pct = ((base - c) / base * 100.0) if lower_is_better else ((c - base) / base * 100.0)
+        return pct
+
+    def _cand_val(vals):
+        return vals[1] if len(vals) >= 2 and isinstance(vals[1], (int, float)) and not isinstance(vals[1], bool) and math.isfinite(vals[1]) else None
+
+    sec_map = {s.get('title', '').lower(): s for s in card.get('sections', [])}
+    pp_sec = sec_map.get('prefill')
+    tg_sec = sec_map.get('decode')
+    ttft_sec = sec_map.get('time to first token')
+    other_sec = sec_map.get('other measurements')
+    compact_rendered = False
+    if pp_sec and tg_sec:
+        def _pair(vals):
+            if len(vals) < 2:
+                return None
+            b_vals = [vals[0]] + ([vals[2]] if len(vals) >= 3 and isinstance(vals[2], (int, float)) else [])
+            b_vals = [v for v in b_vals if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0]
+            c = vals[1]
+            if not b_vals or not isinstance(c, (int, float)) or isinstance(c, bool) or not math.isfinite(c) or c <= 0:
+                return None
+            base = sum(b_vals) / len(b_vals)
+            return base, c, (c - base) / base * 100.0
+
+        pp_pairs = {r['label']: _pair(r['values']) for r in pp_sec.get('rows', [])}
+        tg_pairs = {r['label']: _pair(r['values']) for r in tg_sec.get('rows', [])}
+        buckets = []
+        seen = set()
+        for r in pp_sec.get('rows', []):
+            lbl = r['label']
+            short = lbl
+            digits = ''.join(ch for ch in lbl if ch.isdigit())
+            if digits and int(digits) >= 1000:
+                short = f'{round(int(digits) / 1024)}K'
+            if short in seen:
+                continue
+            pp_p = pp_pairs.get(lbl)
+            tg_p = tg_pairs.get(lbl)
+            if pp_p and tg_p:
+                seen.add(short)
+                buckets.append((short, pp_p, tg_p))
+        buckets = buckets[:6]
+        if buckets:
+            compact_rendered = True
+            # Prominent A (Base) -> B (Candidate) comparison banner
+            cols_hdr = pp_sec.get('columns', [])
+            base_lbl = str(cols_hdr[0]).replace(' (before)', '').replace(' before', '') if len(cols_hdr) >= 1 else 'Baseline'
+            cand_lbl = str(cols_hdr[1]) if len(cols_hdr) >= 2 else 'Candidate'
+            rect(margin, y, content, 42, PANEL, 10, EDGE)
+            label(margin + 18, y + 27, f'BASE (A):  {base_lbl}', 15, MUTED, 700)
+            label(margin + content / 2, y + 27, '→', 18, SERIES[0], 700, 'middle')
+            label(margin + content - 18, y + 27, f'CANDIDATE (B):  {cand_lbl}', 15, INK, 700, 'end')
+            y += 56
+
+            # 4-tile KPI strip
+            short_dec_row = tg_sec['rows'][0] if tg_sec.get('rows') else None
+            short_dec = _cand_val(short_dec_row['values']) if short_dec_row else None
+            short_dec_d = _delta_pct(short_dec_row['values']) if short_dec_row else None
+            pp_cands = [(_cand_val(r['values']), _delta_pct(r['values'])) for r in pp_sec.get('rows', []) if _cand_val(r['values']) is not None]
+            best_pp, best_pp_d = max(pp_cands, key=lambda t: t[0]) if pp_cands else (None, None)
+            startup_v, vram_v = None, None
+            for r in (other_sec or {}).get('rows', []):
+                rl = r['label'].lower()
+                if 'startup' in rl:
+                    startup_v = _cand_val(r['values'])
+                elif 'gpu peak' in rl or 'vram' in rl:
+                    vram_v = _cand_val(r['values'])
+            kpis = [
+                ('SHORT DECODE', f'{short_dec:.1f} tok/s' if short_dec else '—', f'{short_dec_d:+.1f}% vs A' if short_dec_d is not None else '', '#10b981' if (short_dec_d or 0) >= 0 else '#f43f5e'),
+                ('PEAK PREFILL', f'{best_pp:,.0f} tok/s' if best_pp else '—', f'{best_pp_d:+.1f}% vs A' if best_pp_d is not None else '', '#10b981' if (best_pp_d or 0) >= 0 else '#f43f5e'),
+                ('STARTUP', f'{startup_v:.2f} s' if startup_v is not None else '—', 'cold boot to ready', SERIES[0]),
+                ('PEAK VRAM', f'{vram_v / 1024:.2f} GiB' if vram_v is not None else '—', f'{vram_v:,.0f} MiB' if vram_v is not None else '', SERIES[0]),
+            ]
+            kpi_w = (content - 3 * 14) / 4
+            for i, (ktitle, kval, ksub, kcol) in enumerate(kpis):
+                kx = margin + i * (kpi_w + 14)
+                rect(kx, y, kpi_w, 86, PANEL, 12, EDGE)
+                label(kx + 18, y + 26, ktitle, 12, MUTED, 700)
+                label(kx + 18, y + 54, kval, 24, INK, 700)
+                if ksub:
+                    label(kx + 18, y + 74, ksub, 12, kcol, 600)
+            y += 102
+
+            # A2 Bullet Charts: Prefill (left) + Decode (right)
+            half = (content - 16) / 2
+            panel_h = 84 + len(buckets) * 38
+            lx, rx = margin, margin + half + 16
+            rect(lx, y, half, panel_h, PANEL, 13, EDGE)
+            rect(rx, y, half, panel_h, PANEL, 13, EDGE)
+            label(lx + 22, y + 32, 'PREFILL THROUGHPUT (A vs B)', 16, INK, 700)
+            label(lx + 22, y + 50, 'White tick = Base (A)  ·  Bar = Candidate (B) tok/s', 12, MUTED)
+            label(rx + 22, y + 32, 'DECODE THROUGHPUT (A vs B)', 16, INK, 700)
+            label(rx + 22, y + 50, 'White tick = Base (A)  ·  Bar = Candidate (B) tok/s', 12, MUTED)
+
+            pp_max = max(max(b[1][0], b[1][1]) for b in buckets) * 1.12
+            tg_max = max(max(b[2][0], b[2][1]) for b in buckets) * 1.12
+            track_w = half - 220
+
+            def _bullet(px, ry, short, base_v, cand_v, delta_p, vmax, fmt):
+                label(px + 62, ry + 5, short, 13, INK, 700, 'end')
+                tx = px + 74
+                rect(tx, ry - 9, track_w, 18, '#1e293b', 4)
+                bw = max(4.0, (cand_v / vmax) * track_w)
+                col = '#10b981' if delta_p >= 2.0 else ('#f43f5e' if delta_p <= -2.0 else '#64748b')
+                rect(tx, ry - 6, bw, 12, col, 3)
+                ax = tx + (base_v / vmax) * track_w
+                elements.append(f'<line x1="{ax:.1f}" y1="{ry - 12}" x2="{ax:.1f}" y2="{ry + 12}" stroke="#f8fafc" stroke-width="2.5"/>')
+                val_txt = f'{format(cand_v, fmt)} ({delta_p:+.1f}%)'
+                label(tx + track_w + 10, ry + 5, val_txt, 12, col if abs(delta_p) >= 2.0 else INK, 700, 'start')
+
+            for i, (short, pp_p, tg_p) in enumerate(buckets):
+                ry = y + 80 + i * 38
+                _bullet(lx, ry, short, pp_p[0], pp_p[1], pp_p[2], pp_max, ',.0f')
+                _bullet(rx, ry, short, tg_p[0], tg_p[1], tg_p[2], tg_max, '.1f')
+
+            y += panel_h + 15
+
+    for section in ([] if compact_rendered else card['sections']):
         columns = section['columns']
         limit = max(1, min(6, int(section.get('columns_per_panel', 5))))
         for start in range(0, len(columns), limit):

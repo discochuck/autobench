@@ -254,7 +254,7 @@ def tuning_sweep(experiment, bench, output, config, specs, target_length):
             control = experiment.measure(best, label + '-retained')
         else:
             control = right
-    return {'best_trial': best, 'promotion': 'pending qualification', 'trials': decisions}
+    return {'best_trial': best, 'best_sample': control, 'promotion': 'pending qualification', 'trials': decisions}
 
 
 def run(job, output):
@@ -557,10 +557,12 @@ def run(job, output):
 
     experiment = Experiment()
     experiment.draft_model = profile.get('draft_model')
+    is_ik = job.get('source', '').endswith('/ik_llama.cpp')
     args = ['--ctx-size', str(bench.CTX), '--parallel', '1', '--jinja',
-            '--slots', '--host', '0.0.0.0', '--port', '8080',
+            *([] if is_ik else ['--slots']),
+            '--host', '0.0.0.0', '--port', '8080',
             '--n-gpu-layers', str(profile['gpu_layers']), '--batch-size', '512',
-            '--ubatch-size', '256', '--fit', 'off',
+            '--ubatch-size', '256', *([] if is_ik else ['--fit', 'off']),
             *profile.get('default_engine_flags', []), *profile.get('engine_flags', [])]
     configurations = {name: {'name': name, 'args': ['--model', name, *args]} for name in models}
     write(output / 'environment.json', {'images': images, 'runtimes': runtimes, 'configurations': configurations,
@@ -638,8 +640,16 @@ def run(job, output):
                     result['quality'][role]['glb'] = glb_quality(experiment, bench, output, role, glb)
                 write(output / 'quality.json', result['quality'])
         if specs := profile.get('tuning_sweep'):
-            result['tuning'] = tuning_sweep(
+            tuning = tuning_sweep(
                 experiment, bench, output, configurations['candidate'], specs, max(prefill_lengths))
+            best_sample = tuning.pop('best_sample', None)
+            result['tuning'] = tuning
+            if best_sample and any(t.get('passed') for t in tuning.get('trials', [])):
+                for label, extract in measured:
+                    try:
+                        metrics[label]['tuned'] = round(extract(best_sample), 3)
+                    except Exception:
+                        pass
         if serving := profile.get('serving'):
             result['serving'] = {}
             clients = serving['clients']

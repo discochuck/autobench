@@ -1,0 +1,7 @@
+[Unit]
+Description=Publish updated Autobench Portfolio to Canvi
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.t3/projects/autobench
+ExecStart=/usr/bin/python3 canvi_portfolio.py --publish
