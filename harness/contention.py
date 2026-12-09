@@ -1,0 +1,491 @@
+"""Single-GPU & display contention telemetry, VRAM preflight, and arm invalidation (stdlib only)."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+import json
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import threading
+import time
+from typing import Any, Callable
+
+MIB = 1024 * 1024
+DISPLAY_RESERVE_MIN_MIB = 1536.0
+HEADLESS_RESERVE_MIB = 512.0
+SHARED_DEMOTION_LIMIT_MIB = 64.0
+FOREIGN_3D_UTIL_LIMIT_PCT = 5.0
+FOREIGN_VRAM_DRIFT_WARN_MIB = 256.0
+BENCHMARK_PROC_PATTERNS = ('vmmem', 'wsl', 'llama-server', 'strata', 'rustingstrata', 'ollama', 'vllm')
+
+KV_BYTES_PER_ELEM = {
+    'f32': 4.0,
+    'f16': 2.0,
+    'bf16': 2.0,
+    'q8_0': 34.0 / 32.0,
+    'q4_0': 18.0 / 32.0,
+    'q4_1': 20.0 / 32.0,
+}
+
+Runner = Callable[..., subprocess.CompletedProcess[str]]
+
+
+def _default_runner(cmd: list[str], *, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def _percentile(values: list[float], frac: float) -> float:
+    if not values:
+        return 0.0
+    s = sorted(values)
+    pos = (len(s) - 1) * frac
+    lo = int(pos)
+    hi = min(lo + 1, len(s) - 1)
+    return s[lo] + (s[hi] - s[lo]) * (pos - lo)
+
+
+def estimate_kv_bytes(gguf_info: dict[str, Any], ctx: int, *, kv_type: str = 'f16') -> int:
+    """Estimate KV cache bytes for context `ctx` from GGUF inventory metadata."""
+    md = gguf_info.get('metadata') or {}
+    arch = md.get('general.architecture', 'llama')
+    layers = len(gguf_info.get('full_attention_layers') or []) or int(md.get(f'{arch}.block_count', 0))
+    heads_kv = int(md.get(f'{arch}.attention.head_count_kv', md.get(f'{arch}.attention.head_count', 0)))
+    heads_q = max(1, int(md.get(f'{arch}.attention.head_count', 1)))
+    emb = int(md.get(f'{arch}.embedding_length', 0))
+    kd = int(md.get(f'{arch}.attention.key_length', emb // heads_q if emb else 0))
+    vd = int(md.get(f'{arch}.attention.value_length', kd))
+    bpe = KV_BYTES_PER_ELEM.get(kv_type.lower(), 2.0)
+    return int(layers * heads_kv * (kd + vd) * bpe * ctx)
+
+
+def compute_reserve_mib(*, is_display: bool, foreign_peak_mib: float = 0.0) -> float:
+    if not is_display:
+        return HEADLESS_RESERVE_MIB
+    return max(DISPLAY_RESERVE_MIN_MIB, foreign_peak_mib * 1.5)
+
+
+def is_benchmark_process(proc_name: str) -> bool:
+    low = (proc_name or '').lower()
+    return any(tok in low for tok in BENCHMARK_PROC_PATTERNS)
+
+
+def parse_wddm_counter_json(
+    raw_json: str,
+    *,
+    pid_names: dict[int, str] | None = None,
+) -> dict[str, Any]:
+    """Parse PowerShell Get-Counter JSON payload into benchmark vs foreign GPU usage.
+
+    Expected shape: list of {"Path": "...\\gpu process memory(pid_1234_...)\\dedicated usage", "CookedValue": float}
+    or {"CounterSamples": [...]}.
+    """
+    pid_names = pid_names or {}
+    data = json.loads(raw_json)
+    samples = data.get('CounterSamples', data) if isinstance(data, dict) else data
+    if not isinstance(samples, list):
+        samples = [samples]
+
+    dedicated_by_pid: dict[int, float] = defaultdict(float)
+    shared_by_pid: dict[int, float] = defaultdict(float)
+    util3d_by_pid: dict[int, float] = defaultdict(float)
+    adapter_dedicated_bytes = 0.0
+
+    for item in samples:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get('Path') or '').lower()
+        val = float(item.get('CookedValue') or 0.0)
+        if 'gpu adapter memory' in path and 'dedicated usage' in path:
+            adapter_dedicated_bytes += val
+            continue
+        m_pid = re.search(r'pid_(\d+)', path)
+        if not m_pid:
+            continue
+        pid = int(m_pid.group(1))
+        if 'gpu process memory' in path:
+            if 'dedicated usage' in path:
+                dedicated_by_pid[pid] += val
+            elif 'shared usage' in path:
+                shared_by_pid[pid] += val
+        elif 'gpu engine' in path and 'utilization percentage' in path:
+            if 'engtype_3d' in path or 'engtype_videodecode' in path or 'engtype_copy' in path:
+                util3d_by_pid[pid] += val
+
+    foreign_vram_by_process: list[dict[str, Any]] = []
+    foreign_dedicated_mib = 0.0
+    foreign_3d_util = 0.0
+    bench_dedicated_mib = 0.0
+    bench_shared_mib = 0.0
+
+    all_pids = set(dedicated_by_pid) | set(shared_by_pid) | set(util3d_by_pid)
+    for pid in sorted(all_pids):
+        name = pid_names.get(pid, f'pid_{pid}')
+        ded_mib = dedicated_by_pid.get(pid, 0.0) / MIB
+        shr_mib = shared_by_pid.get(pid, 0.0) / MIB
+        util = util3d_by_pid.get(pid, 0.0)
+        if is_benchmark_process(name):
+            bench_dedicated_mib += ded_mib
+            bench_shared_mib += shr_mib
+        else:
+            foreign_dedicated_mib += ded_mib
+            foreign_3d_util += util
+            if ded_mib >= 1.0 or util >= 0.5:
+                foreign_vram_by_process.append({
+                    'pid': pid,
+                    'name': name,
+                    'dedicated_mib': round(ded_mib, 2),
+                    'shared_mib': round(shr_mib, 2),
+                    'util_pct': round(util, 2),
+                })
+
+    foreign_vram_by_process.sort(key=lambda r: r['dedicated_mib'], reverse=True)
+    return {
+        'time': time.time(),
+        'adapter_dedicated_mib': round(adapter_dedicated_bytes / MIB, 2),
+        'foreign_dedicated_mib': round(foreign_dedicated_mib, 2),
+        'foreign_3d_util_pct': round(foreign_3d_util, 2),
+        'bench_dedicated_mib': round(bench_dedicated_mib, 2),
+        'bench_shared_mib': round(bench_shared_mib, 2),
+        'foreign_vram_by_process': foreign_vram_by_process,
+    }
+
+
+def count_tdr_events(
+    *,
+    runner: Runner | None = None,
+    raw_output: str | None = None,
+) -> list[str]:
+    """Return list of TDR EventID 4101 timestamps/fingerprints from Windows System log."""
+    if raw_output is None:
+        run = runner or _default_runner
+        cmd = [
+            'wevtutil.exe', 'qe', 'System',
+            '/q:*[System[(EventID=4101)]]', '/f:text', '/rd:true', '/c:5',
+        ]
+        try:
+            proc = run(cmd, timeout=10.0)
+            if proc.returncode != 0:
+                return []
+            raw_output = proc.stdout or ''
+        except (OSError, subprocess.SubprocessError):
+            return []
+    events = re.findall(r'Date:\s*([^\r\n]+)', raw_output)
+    return [e.strip() for e in events]
+
+
+def sample_linux_fdinfo(proc_root: str | Path = '/proc') -> list[dict[str, Any]]:
+    """Read per-process drm-memory-vram from Linux /proc/*/fdinfo/*."""
+    root = Path(proc_root)
+    by_pid: dict[int, float] = defaultdict(float)
+    names: dict[int, str] = {}
+    if not root.is_dir():
+        return []
+    for entry in root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        fdinfo = entry / 'fdinfo'
+        if not fdinfo.is_dir():
+            continue
+        seen_client_ids: set[str] = set()
+        try:
+            for fd in fdinfo.iterdir():
+                try:
+                    txt = fd.read_text(errors='ignore')
+                except OSError:
+                    continue
+                if 'drm-memory-vram:' not in txt:
+                    continue
+                cid_m = re.search(r'drm-client-id:\s*(\S+)', txt)
+                if cid_m:
+                    if cid_m.group(1) in seen_client_ids:
+                        continue
+                    seen_client_ids.add(cid_m.group(1))
+                m = re.search(r'drm-memory-vram:\s*(\d+)\s*(KiB|MiB|B)', txt)
+                if m:
+                    val = float(m.group(1))
+                    unit = m.group(2)
+                    mib = val / 1024.0 if unit == 'KiB' else (val if unit == 'MiB' else val / MIB)
+                    by_pid[pid] += mib
+        except OSError:
+            continue
+        if pid in by_pid:
+            try:
+                names[pid] = (entry / 'comm').read_text().strip()
+            except OSError:
+                names[pid] = f'pid_{pid}'
+    rows = [
+        {'pid': pid, 'name': names.get(pid, f'pid_{pid}'), 'dedicated_mib': round(mib, 2)}
+        for pid, mib in by_pid.items()
+        if mib >= 1.0
+    ]
+    rows.sort(key=lambda r: r['dedicated_mib'], reverse=True)
+    return rows
+
+
+def sample_linux_sysfs_gpu(drm_root: str | Path = '/sys/class/drm') -> dict[str, Any]:
+    """Read AMD sysfs VRAM/busy/clock/hwmon metrics when present."""
+    root = Path(drm_root)
+    if not root.is_dir():
+        return {}
+    for card in sorted(root.glob('card*/device')):
+        vram_used = card / 'mem_info_vram_used'
+        vram_total = card / 'mem_info_vram_total'
+        if not (vram_used.is_file() and vram_total.is_file()):
+            continue
+        out: dict[str, Any] = {'card': card.parent.name}
+        try:
+            used_b = int(vram_used.read_text().strip())
+            tot_b = int(vram_total.read_text().strip())
+            out['vram_used_mib'] = round(used_b / MIB, 2)
+            out['vram_total_mib'] = round(tot_b / MIB, 2)
+            out['vram_free_mib'] = round(max(0, tot_b - used_b) / MIB, 2)
+        except (OSError, ValueError):
+            pass
+        busy = card / 'gpu_busy_percent'
+        if busy.is_file():
+            try:
+                out['gpu_busy_pct'] = float(busy.read_text().strip())
+            except (OSError, ValueError):
+                pass
+        sclk = card / 'pp_dpm_sclk'
+        if sclk.is_file():
+            try:
+                active = next((ln.strip() for ln in sclk.read_text().splitlines() if '*' in ln), None)
+                if active:
+                    out['sclk'] = active
+            except OSError:
+                pass
+        for hwmon in sorted((card / 'hwmon').glob('hwmon*')) if (card / 'hwmon').is_dir() else []:
+            temp = hwmon / 'temp1_input'
+            if temp.is_file():
+                try:
+                    out['temp_c'] = round(int(temp.read_text().strip()) / 1000.0, 1)
+                except (OSError, ValueError):
+                    pass
+            pwr = hwmon / 'power1_average'
+            if pwr.is_file():
+                try:
+                    out['power_w'] = round(int(pwr.read_text().strip()) / 1e6, 1)
+                except (OSError, ValueError):
+                    pass
+        return out
+    return {}
+
+
+def sample_nvidia_smi(*, runner: Runner | None = None) -> dict[str, Any]:
+    run = runner or _default_runner
+    try:
+        proc = run(
+            [
+                'nvidia-smi',
+                '--query-gpu=memory.used,memory.free,memory.total,utilization.gpu,temperature.gpu,power.draw',
+                '--format=csv,noheader,nounits',
+            ],
+            timeout=10.0,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {}
+        parts = [p.strip() for p in proc.stdout.strip().splitlines()[0].split(',')]
+        if len(parts) < 6:
+            return {}
+        return {
+            'vram_used_mib': float(parts[0]),
+            'vram_free_mib': float(parts[1]),
+            'vram_total_mib': float(parts[2]),
+            'gpu_busy_pct': float(parts[3]),
+            'temp_c': float(parts[4]),
+            'power_w': float(parts[5]) if parts[5].replace('.', '', 1).isdigit() else None,
+        }
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+def preflight_vram_check(
+    *,
+    vram_total_mib: float,
+    vram_free_mib: float,
+    model_bytes: int,
+    kv_bytes: int,
+    is_display: bool = True,
+    foreign_vram_by_process: list[dict[str, Any]] | None = None,
+    foreign_peak_mib: float | None = None,
+    daily_driver: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Check whether GPU VRAM fits model + KV(ctx) + display/headless reserve."""
+    procs = list(foreign_vram_by_process or [])
+    if foreign_peak_mib is None:
+        foreign_peak_mib = sum(float(p.get('dedicated_mib', 0.0)) for p in procs)
+    reserve_mib = compute_reserve_mib(is_display=is_display, foreign_peak_mib=foreign_peak_mib)
+    need_mib = (model_bytes + kv_bytes) / MIB
+    required_mib = need_mib + reserve_mib
+    ok = vram_free_mib >= required_mib
+
+    reason = 'ok'
+    if not ok:
+        top = ', '.join(
+            f"{p.get('name', '?')} ({p.get('dedicated_mib', 0):.0f} MiB)"
+            for p in procs[:5]
+        )
+        holder_note = f' Active foreign VRAM holders: {top}.' if top else ''
+        reason = (
+            f'Insufficient free VRAM: {vram_free_mib:.0f} MiB free < '
+            f'{required_mib:.0f} MiB required ({need_mib:.0f} MiB model+KV + {reserve_mib:.0f} MiB reserve).'
+            + holder_note
+        )
+    return {
+        'vram_total': round(vram_total_mib, 2),
+        'vram_free': round(vram_free_mib, 2),
+        'foreign_vram_by_process': procs,
+        'need_vram_estimate': round(need_mib, 2),
+        'reserve_mib': round(reserve_mib, 2),
+        'daily_driver': daily_driver or {'detected': False, 'identity': None, 'action': 'none'},
+        'decision': 'allow' if ok else 'refuse',
+        'reason': reason,
+    }
+
+
+def evaluate_arm_contention(
+    samples: list[dict[str, Any]],
+    *,
+    tdr_events_delta: int = 0,
+    power_plan_changed: bool = False,
+    sentinel_drift_pct: float = 0.0,
+    sentinel_sigma_pct: float = 1.5,
+    cpu_load_samples: list[float] | None = None,
+) -> dict[str, Any]:
+    """Summarize and validate one arm's contention telemetry against fixed invalidation thresholds."""
+    foreign_vrams = [float(s.get('foreign_dedicated_mib', 0.0)) for s in samples]
+    foreign_utils = [float(s.get('foreign_3d_util_pct', 0.0)) for s in samples]
+    bench_shared = [float(s.get('bench_shared_mib', 0.0)) for s in samples]
+
+    foreign_vram_max = max(foreign_vrams) if foreign_vrams else 0.0
+    foreign_vram_med = statistics.median(foreign_vrams) if foreign_vrams else 0.0
+    foreign_3d_p95 = _percentile(foreign_utils, 0.95) if foreign_utils else 0.0
+    shared_growth = (max(bench_shared) - bench_shared[0]) if len(bench_shared) >= 2 else 0.0
+    cpu_p95 = _percentile(cpu_load_samples or [], 0.95) if cpu_load_samples else 0.0
+
+    invalid_reasons: list[str] = []
+    if tdr_events_delta > 0:
+        invalid_reasons.append(f'TDR EventID 4101 fired ({tdr_events_delta} event(s))')
+    if shared_growth > SHARED_DEMOTION_LIMIT_MIB:
+        invalid_reasons.append(
+            f'WDDM VRAM demotion detected: benchmark shared memory grew by {shared_growth:.1f} MiB '
+            f'(limit {SHARED_DEMOTION_LIMIT_MIB:.0f} MiB)'
+        )
+    if foreign_3d_p95 > FOREIGN_3D_UTIL_LIMIT_PCT:
+        invalid_reasons.append(
+            f'Foreign GPU 3D utilization p95 {foreign_3d_p95:.1f}% exceeded {FOREIGN_3D_UTIL_LIMIT_PCT:.0f}%'
+        )
+    if sentinel_drift_pct > 2.0 * max(sentinel_sigma_pct, 0.5):
+        invalid_reasons.append(
+            f'Within-arm sentinel drift {sentinel_drift_pct:.2f}% exceeded 2*sigma ({2.0 * max(sentinel_sigma_pct, 0.5):.2f}%)'
+        )
+    if power_plan_changed:
+        invalid_reasons.append('Windows power plan changed during arm')
+
+    return {
+        'foreign_vram_max': round(foreign_vram_max, 2),
+        'foreign_vram_median': round(foreign_vram_med, 2),
+        'foreign_3d_util_p95': round(foreign_3d_p95, 2),
+        'bench_shared_usage_growth': round(shared_growth, 2),
+        'tdr_events': int(tdr_events_delta),
+        'power_plan_changed': bool(power_plan_changed),
+        'cpu_load_p95': round(cpu_p95, 2),
+        'sentinel_drift_pct': round(sentinel_drift_pct, 3),
+        'invalid': bool(invalid_reasons),
+        'invalid_reasons': invalid_reasons,
+    }
+
+
+def evaluate_run_contention(per_arm: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate per-arm contention records and add cross-arm foreign VRAM drift warnings."""
+    warnings: list[str] = []
+    if len(per_arm) >= 2:
+        vrams = [float(a.get('foreign_vram_max', 0.0)) for a in per_arm]
+        drift = max(vrams) - min(vrams)
+        if drift > FOREIGN_VRAM_DRIFT_WARN_MIB:
+            warnings.append(
+                f'Foreign VRAM changed by {drift:.0f} MiB across arms '
+                f'(warning threshold {FOREIGN_VRAM_DRIFT_WARN_MIB:.0f} MiB)'
+            )
+    any_invalid = any(bool(a.get('invalid')) for a in per_arm)
+    return {
+        'per_arm': per_arm,
+        'warnings': warnings,
+        'invalid': any_invalid,
+    }
+
+
+def should_rerun_invalid_arm(attempts_so_far: int, *, max_reruns: int = 2) -> bool:
+    return attempts_so_far <= max_reruns
+
+
+class WslContentionSampler:
+    """Persistent PowerShell WDDM counter loop for WSL (injectable Popen for tests)."""
+
+    PS_SCRIPT = (
+        '$paths = @('
+        "'\\GPU Process Memory(*)\\Dedicated Usage',"
+        "'\\GPU Process Memory(*)\\Shared Usage',"
+        "'\\GPU Engine(*)\\Utilization Percentage',"
+        "'\\GPU Adapter Memory(*)\\Dedicated Usage');"
+        'while ($true) {'
+        '  $procs = @{}; Get-Process | ForEach-Object { $procs[$_.Id] = $_.ProcessName };'
+        '  $c = (Get-Counter -Counter $paths -ErrorAction SilentlyContinue).CounterSamples |'
+        '       Select-Object Path, CookedValue;'
+        '  @{procs=$procs; CounterSamples=$c} | ConvertTo-Json -Compress -Depth 4;'
+        '  Start-Sleep -Seconds 2'
+        '}'
+    )
+
+    def __init__(self, *, popen_fn: Callable[..., Any] | None = None):
+        self._popen = popen_fn or subprocess.Popen
+        self._proc: Any = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.samples: list[dict[str, Any]] = []
+        self.errors: list[str] = []
+
+    def start(self) -> None:
+        self._proc = self._popen(
+            ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', self.PS_SCRIPT],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self._thread = threading.Thread(target=self._read_loop, daemon=True)
+        self._thread.start()
+
+    def _read_loop(self) -> None:
+        if not self._proc or not self._proc.stdout:
+            return
+        for line in self._proc.stdout:
+            if self._stop.is_set():
+                break
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                raw = json.loads(line)
+                procs = {int(k): str(v) for k, v in (raw.get('procs') or {}).items() if str(k).isdigit()}
+                self.samples.append(parse_wddm_counter_json(json.dumps(raw), pid_names=procs))
+            except (ValueError, KeyError, TypeError) as exc:
+                self.errors.append(str(exc))
+
+    def stop(self) -> list[dict[str, Any]]:
+        self._stop.set()
+        if self._proc is not None:
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+        if self._thread is not None:
+            self._thread.join(timeout=3)
+        return list(self.samples)

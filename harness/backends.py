@@ -34,9 +34,16 @@ def get_backend(name='rocm'):
     return dict(BACKENDS[key], name=key)
 
 
-def docker_device_flags(backend='rocm', gpu=None):
+def docker_device_flags(backend='rocm', gpu=None, *, platform_kind=None):
     spec = get_backend(backend)
-    flags = list(spec['docker_flags'])
+    if platform_kind == 'wsl' and spec['name'] == 'rocm':
+        flags = [
+            '--device', '/dev/dxg',
+            '-e', 'HSA_ENABLE_DXG_DETECTION=1',
+            '-v', '/usr/lib/wsl/lib/libdxcore.so:/usr/lib/libdxcore.so:ro',
+        ]
+    else:
+        flags = list(spec['docker_flags'])
     if gpu and str(gpu) != 'default':
         if spec['name'] == 'cuda':
             flags = ['--gpus', f'device={gpu}']
