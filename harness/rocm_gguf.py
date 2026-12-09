@@ -71,10 +71,14 @@ def api(path, body=None, timeout=10):
 
 
 def power():
-    if not Path(POWERCFG).exists():
+    if sys.platform == 'win32':
+        exe = 'powercfg.exe'
+    elif Path(POWERCFG).exists():
+        exe = POWERCFG
+    else:
         return 'unavailable: non-windows'
     try:
-        return command(POWERCFG, '/getactivescheme', timeout=15).strip()
+        return command(exe, '/getactivescheme', timeout=15).strip()
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return 'unavailable: powercfg failed'
 

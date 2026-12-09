@@ -4,7 +4,6 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import json
 import os
@@ -25,6 +24,12 @@ from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from autobench_stats import ALL_VALID_VERDICTS, NoiseRegistry, evaluate_samples
 from benchmark_card import save_card, worker_metrics
+from harness.compat import (
+    acquire_file_lock,
+    default_user_dirs,
+    popen_isolated_kwargs,
+    terminate_process_tree,
+)
 from harness.environment import collect_environment as _collect_environment, detect_platform
 from harness.history import ProfileHistory
 from harness.lease import (
@@ -100,13 +105,12 @@ def _cached_file_sha256(state, path):
 
 
 def _default_paths():
-    """Use repo-relative config/state inside a git checkout, XDG paths when installed."""
+    """Use repo-relative config/state inside a git checkout, OS user dirs when installed."""
     here = Path(__file__).resolve().parent
     if (here / '.git').exists() or (here / 'sources.toml').is_file():
         return here / 'sources.toml', here / '.autobench'
-    cfg_root = Path(os.environ.get('XDG_CONFIG_HOME', str(Path.home() / '.config'))).expanduser()
-    state_root = Path(os.environ.get('XDG_STATE_HOME', str(Path.home() / '.local/state'))).expanduser()
-    return cfg_root / 'autobench' / 'sources.toml', state_root / 'autobench'
+    cfg_dir, state_dir = default_user_dirs('autobench')
+    return cfg_dir / 'sources.toml', state_dir
 
 
 def _resolve_argv(argv, base_dir):
@@ -774,29 +778,18 @@ def _make_local_lease(state, gpu, *, pause_server=False, router_container=None):
 
 
 def _run_managed(argv, *, stdout=None, stderr=None, env=None, timeout=None, grace=30.0):
-    """Run a child command in its own process group with TERM -> grace -> KILL timeout."""
+    """Run a child command in an isolated process group with cross-platform TERM -> grace -> KILL."""
     proc = subprocess.Popen(
         argv,
         stdout=stdout,
         stderr=stderr,
         env=env,
-        start_new_session=True,
+        **popen_isolated_kwargs(),
     )
     try:
         rc = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            proc.wait(timeout=grace)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
+        terminate_process_tree(proc, grace=grace)
         raise subprocess.TimeoutExpired(argv, timeout)
     if rc != 0:
         raise subprocess.CalledProcessError(rc, argv)
@@ -852,9 +845,9 @@ def run_job(db, state, gpu=None, *, pause_server=False):
     target_gpu = _gpu_key(gpu)
     safe_gpu = ''.join(c if c.isalnum() or c in ('-', '_', ',') else '_' for c in target_gpu)
     lock_file = state / ('worker.lock' if target_gpu == 'default' else f'worker-gpu-{safe_gpu}.lock')
-    with lock_file.open('a') as lock:
+    with lock_file.open('a+') as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquire_file_lock(lock, blocking=False)
         except BlockingIOError:
             return
         # Reconcile any stale 'running' jobs for this GPU (holding lock_file proves no worker is active).
@@ -1695,6 +1688,13 @@ def cmd_logs(db, state, args):
 
 
 def cmd_install_systemd(args):
+    if sys.platform != 'linux' and args.dir == '~/.config/systemd/user':
+        print(
+            f'systemd user units are Linux-only (detected {sys.platform}). '
+            'On macOS use launchd (~Library/LaunchAgents); on Windows use Task Scheduler, '
+            'or pass --dir explicitly to export unit files anyway.'
+        )
+        return
     repo_dir = Path(__file__).resolve().parent
     target_dir = Path(args.dir).expanduser()
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -1891,7 +1891,13 @@ def cmd_ab(args, *, state=None, runner=None, lease_factory=None):
 
     platform_kind = detect_platform()
     if args.backend == 'auto':
-        backend = 'cuda' if platform_kind == 'linux-nvidia' else ('rocm' if platform_kind in ('wsl', 'linux-amd') else 'vulkan')
+        backend = {
+            'darwin': 'metal',
+            'linux-nvidia': 'cuda',
+            'wsl': 'rocm',
+            'linux-amd': 'rocm',
+            'windows': 'cuda' if shutil.which('nvidia-smi') else 'vulkan',
+        }.get(platform_kind, 'vulkan')
     else:
         backend = args.backend
 
@@ -2145,8 +2151,8 @@ def main():
               f'{len(inventory["unresolved_artifacts"])} unresolved artifacts')
     with open_db(state / 'state.sqlite') as db:
         if args.action == 'poll':
-            with (state / 'poll.lock').open('a') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            with (state / 'poll.lock').open('a+') as lock:
+                acquire_file_lock(lock, blocking=True)
                 errors = poll(db, config, json.loads(inventory_file.read_text()))
                 write(state / 'poll-errors.json', errors)
                 print(f'Poll completed with {len(errors)} source errors')

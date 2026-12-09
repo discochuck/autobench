@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -12,6 +11,8 @@ import socket
 import subprocess
 import time
 from typing import Any, Callable
+
+from harness.compat import acquire_file_lock, release_file_lock
 
 KNOWN_LLM_PORTS: tuple[tuple[int, str], ...] = (
     (8080, 'llama-server/router'),
@@ -143,9 +144,9 @@ class LocalLease:
         self.state.mkdir(parents=True, exist_ok=True)
         safe = ''.join(c if c.isalnum() or c in ('-', '_', ',') else '_' for c in self.gpu)
         lock_path = self.state / f'local-gpu-{safe}.lock'
-        self._lock_fh = lock_path.open('a')
+        self._lock_fh = lock_path.open('a+')
         try:
-            fcntl.flock(self._lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquire_file_lock(self._lock_fh, blocking=False)
         except BlockingIOError as exc:
             self._lock_fh.close()
             self._lock_fh = None
@@ -199,7 +200,7 @@ class LocalLease:
     def _release_lock(self) -> None:
         if self._lock_fh is not None:
             try:
-                fcntl.flock(self._lock_fh, fcntl.LOCK_UN)
+                release_file_lock(self._lock_fh)
             finally:
                 self._lock_fh.close()
                 self._lock_fh = None

@@ -5,6 +5,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import signal
@@ -408,7 +409,7 @@ def run(job, output):
         'harness': hashlib.sha256((HARNESS / 'rocm_gguf.py').read_bytes()).hexdigest(),
         'adapter': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         'workloads': hashlib.sha256((HERE / 'benchmark_workloads.py').read_bytes()).hexdigest(),
-        'host': tuple(os.uname()), 'power': power,
+        'host': tuple(platform.uname()), 'power': power,
     })
     checkpoints = Checkpoints(output, contract, same_build and not profile.get('tuning_sweep'), write)
 
