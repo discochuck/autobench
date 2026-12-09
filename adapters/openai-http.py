@@ -9,6 +9,12 @@ import sys
 import time
 from urllib.request import Request, urlopen
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from autobench import load_suite
+from harness.suites import execute_suite
+
 
 def probe_once(endpoint, model, prompt, max_tokens, api_key=None, timeout=120):
     payload = {
@@ -26,6 +32,7 @@ def probe_once(endpoint, model, prompt, max_tokens, api_key=None, timeout=120):
     t0 = time.monotonic()
     first_token_at = None
     chunks = 0
+    pieces = []
     usage = {}
     with urlopen(req, timeout=timeout) as resp:
         for raw_line in resp:
@@ -43,17 +50,21 @@ def probe_once(endpoint, model, prompt, max_tokens, api_key=None, timeout=120):
                 usage = event['usage']
             choices = event.get('choices') or []
             if choices and (choices[0].get('delta') or {}).get('content'):
+                content = choices[0]['delta']['content']
                 if first_token_at is None:
                     first_token_at = time.monotonic()
+                pieces.append(content)
                 chunks += 1
     elapsed = time.monotonic() - t0
     ttft = (first_token_at - t0) if first_token_at is not None else elapsed
     tokens = usage.get('completion_tokens') or max(chunks, 1)
     decode_s = max(elapsed - ttft, 1e-6)
     return {
+        'text': ''.join(pieces),
         'ttft_s': round(ttft, 4),
         'elapsed_s': round(elapsed, 4),
         'tokens': tokens,
+        'token_count_source': 'usage' if usage.get('completion_tokens') else 'chunks_fallback',
         'decode_tok_s': round(tokens / decode_s, 2),
     }
 
@@ -74,10 +85,18 @@ def main():
     samples = [probe_once(endpoint, model, prompt, max_tokens, api_key=api_key) for _ in range(repeats)]
     med_decode = round(statistics.median(s['decode_tok_s'] for s in samples), 2)
     med_ttft = round(statistics.median(s['ttft_s'] for s in samples), 4)
+    suite_results = {}
+    for suite_name in profile.get('suites', []):
+        suite_def = load_suite(suite_name)
+        suite_results[suite_name] = execute_suite(
+            suite_def,
+            query_fn=lambda p, mt: probe_once(endpoint, model, p, mt, api_key=api_key),
+        )
     result = {
         'verdict': 'inconclusive',
         'reason': f'OpenAI HTTP screen ({repeats}x) against {endpoint} ({model}): {med_decode} tok/s, TTFT {med_ttft}s.',
         'samples': samples,
+        'suites': suite_results,
         'metrics': {
             'Decode (tok/s)': {'matched': med_decode},
             'TTFT (s)': {'matched': med_ttft},
