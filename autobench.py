@@ -12,6 +12,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -734,6 +735,80 @@ def labflow_recovery_pending(gpu=None):
     return (directory / f'gpu-{safe}' / 'recovery.json').exists()
 
 
+def _run_managed(argv, *, stdout=None, stderr=None, env=None, timeout=None, grace=30.0):
+    """Run a child command in its own process group with TERM -> grace -> KILL timeout."""
+    proc = subprocess.Popen(
+        argv,
+        stdout=stdout,
+        stderr=stderr,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        raise subprocess.TimeoutExpired(argv, timeout)
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, argv)
+    return rc
+
+
+def _build_freeze_contract(job, run_dir):
+    """Build a stable Labflow freeze contract (no run-directory paths in settings)."""
+    profile = job.get('profile', {})
+    repo_root = Path(__file__).resolve().parent
+    inputs = []
+    for field in ('prepare', 'command'):
+        for tok in profile.get(field) or []:
+            p = Path(str(tok))
+            if p.is_file():
+                inputs.append(str(p.resolve()))
+    harness_dir = repo_root / 'harness'
+    if harness_dir.is_dir():
+        for py in sorted(harness_dir.glob('*.py')):
+            if py.is_file():
+                inputs.append(str(py.resolve()))
+    suite_hashes = {}
+    for suite_name in profile.get('suites', []):
+        try:
+            sp = Path(suite_name) if Path(suite_name).suffix == '.toml' else (repo_root / 'suites' / f'{suite_name}.toml')
+            if sp.is_file():
+                inputs.append(str(sp.resolve()))
+                suite_hashes[suite_name] = hashlib.sha256(sp.read_bytes()).hexdigest()
+        except OSError:
+            pass
+    stable_job = {
+        'source': job.get('source'),
+        'release': job.get('release'),
+        'profile': profile,
+    }
+    baseline = profile.get('baseline') or {}
+    model_sha = baseline.get('model_sha256') or baseline.get('sha256')
+    spec = {
+        'settings': {
+            'job_content_sha256': digest(stable_job),
+            'model_sha256': model_sha,
+            'suite_hashes': suite_hashes,
+        },
+        'inputs': sorted(set(inputs)),
+    }
+    contract_path = Path(run_dir) / 'freeze-contract.json'
+    write(contract_path, spec)
+    return contract_path
+
+
 def run_job(db, state, gpu=None):
     # The lock spans the reservation and report. A crash is retried in a fresh directory.
     target_gpu = _gpu_key(gpu)
@@ -797,30 +872,32 @@ def run_job(db, state, gpu=None):
                 job['model_path'] = model_path
                 write(run / 'job.json', job)
             arguments = [str(run / 'job.json'), str(run)]
-            if _should_use_labflow(profile):
+            prep_timeout = profile.get('prepare_timeout_seconds', 3600) or None
+            run_timeout = profile.get('timeout_seconds', 14400) or None
+            use_lf = _should_use_labflow(profile)
+            if use_lf:
                 command = ['labflow', 'run', '--project', str(run), '--priority', '0']
                 if target_gpu != 'default':
                     command += ['--gpu', target_gpu]
+                if run_timeout:
+                    command += ['--timeout', str(run_timeout)]
                 if profile.get('freeze_attempt'):
-                    entry = run / 'entry.py'
-                    entry.write_text('import os, sys\nos.execv(sys.argv[1], sys.argv[1:])\n')
-                    command += ['--freeze-script', str(entry), '--', '/usr/bin/python3', str(entry)]
-                else:
-                    command += ['--']
-                command += [*profile['command'], *arguments]
+                    contract_file = _build_freeze_contract(job, run)
+                    command += ['--freeze-contract', str(contract_file)]
+                command += ['--', *profile['command'], *arguments]
+                outer_timeout = (run_timeout + 90) if run_timeout else None
             else:
                 command = [*profile['command'], *arguments]
+                outer_timeout = run_timeout
             env = {key: value for key, value in os.environ.items()
                    if key not in {'GH_TOKEN', 'HF_TOKEN', 'GITHUB_TOKEN'}}
-            prep_timeout = profile.get('prepare_timeout_seconds', 3600) or None
-            run_timeout = profile.get('timeout_seconds', 14400) or None
             with (run / 'worker.log').open('w') as log:
                 if preparation := profile.get('prepare'):
-                    subprocess.run([*preparation, *arguments], stdout=log,
-                                   stderr=subprocess.STDOUT, check=True, env=env,
-                                   timeout=prep_timeout)
-                subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True,
-                               env=env, timeout=run_timeout)
+                    _run_managed([*preparation, *arguments], stdout=log,
+                                 stderr=subprocess.STDOUT, env=env,
+                                 timeout=prep_timeout)
+                _run_managed(command, stdout=log, stderr=subprocess.STDOUT,
+                             env=env, timeout=outer_timeout)
             result = json.loads((run / 'result.json').read_text())
             if result['verdict'] not in {'improved', 'regressed', 'inconclusive', 'blocked'}:
                 raise ValueError('Invalid benchmark verdict')

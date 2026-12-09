@@ -83,12 +83,12 @@ class QueueTests(unittest.TestCase):
         marker = Path(os.environ['LABFLOW_STATE']) / 'recovery.json'
         marker.parent.mkdir()
         marker.write_text('{}')
-        with patch('autobench.subprocess.run') as adapter:
+        with patch('autobench._run_managed') as adapter:
             autobench.run_job(self.db, self.state)
             adapter.assert_not_called()
         self.assertEqual(self.db.execute('SELECT state FROM jobs').fetchone()[0], 'deferred')
         marker.unlink()
-        with patch('autobench.subprocess.run', side_effect=FileNotFoundError('runner missing')) as adapter:
+        with patch('autobench._run_managed', side_effect=FileNotFoundError('runner missing')) as adapter:
             autobench.run_job(self.db, self.state)
             adapter.assert_called_once()
         self.assertEqual(self.db.execute('SELECT state FROM jobs').fetchone()[0], 'failed')
@@ -101,7 +101,7 @@ class QueueTests(unittest.TestCase):
             result = {'verdict': 'improved', 'metrics': {'decode': {'baseline': 20, 'tuned': 23}}}
             (Path(argv[-1]) / 'result.json').write_text(json.dumps(result))
 
-        with patch('autobench.subprocess.run', side_effect=adapter):
+        with patch('autobench._run_managed', side_effect=adapter):
             autobench.run_job(self.db, self.state)
             autobench.run_job(self.db, self.state)
         report, = self.state.glob('runs/*/*/REPORT.md')
@@ -125,7 +125,7 @@ class QueueTests(unittest.TestCase):
                 with self.db:
                     self.db.execute('INSERT OR REPLACE INTO jobs VALUES (?, ?, ?, ?)',
                                     ('repeat', json.dumps(job), 'queued', 0))
-                with patch('autobench.subprocess.run') as adapter:
+                with patch('autobench._run_managed') as adapter:
                     def run(argv, **kwargs):
                         if argv[0] == 'labflow':
                             autobench.write(Path(argv[-1]) / 'result.json', {'verdict': expected})
@@ -137,7 +137,7 @@ class QueueTests(unittest.TestCase):
 
     def test_failed_adapter_produces_report(self):
         autobench.observe(self.db, self.key, [self.release('b', '123')], self.config)
-        with patch('autobench.subprocess.run', side_effect=FileNotFoundError('missing adapter')):
+        with patch('autobench._run_managed', side_effect=FileNotFoundError('missing adapter')):
             autobench.run_job(self.db, self.state)
         report, = self.state.glob('runs/*/*/REPORT.md')
         self.assertIn('missing adapter', report.read_text())
@@ -535,18 +535,43 @@ class TemplatesStagingAndGCTests(unittest.TestCase):
                     db.execute('INSERT INTO jobs VALUES (?, ?, ?, ?)',
                                (job_id, json.dumps(job), 'queued', 1.0))
                 with patch('autobench.labflow_recovery_pending', return_value=False), \
-                     patch('autobench.subprocess.run',
+                     patch('autobench._run_managed',
                            side_effect=autobench.subprocess.CalledProcessError(75, ['labflow'])):
                     autobench.run_job(db, state)
                 row = db.execute('SELECT state FROM jobs WHERE id = ?', (job_id,)).fetchone()
                 self.assertEqual(row[0], 'deferred')
 
                 with patch('autobench.labflow_recovery_pending', return_value=False), \
-                     patch('autobench.subprocess.run',
+                     patch('autobench._run_managed',
                            side_effect=autobench.subprocess.TimeoutExpired(['labflow'], 1)):
                     autobench.run_job(db, state)
                 row = db.execute('SELECT state FROM jobs WHERE id = ?', (job_id,)).fetchone()
                 self.assertEqual(row[0], 'failed')
+
+    def test_pgid_timeout_and_stable_freeze_contract(self):
+        with self.assertRaises(autobench.subprocess.TimeoutExpired):
+            autobench._run_managed(
+                [autobench.sys.executable, '-c', 'import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(30)'],
+                timeout=0.2, grace=0.1,
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            job = {
+                'source': 'github.com/team/eng',
+                'release': {'label': 'v1', 'revision': 'b' * 40},
+                'profile': {
+                    'command': [autobench.sys.executable, str(Path(autobench.__file__).with_name('adapters') / 'openai-http.py')],
+                    'baseline': {'revision': 'c' * 40, 'model_sha256': 'd' * 64},
+                    'freeze_attempt': True,
+                    'timeout_seconds': 300,
+                },
+            }
+            r1, r2 = t / 'run1', t / 'run2'
+            r1.mkdir(); r2.mkdir()
+            c1 = json.loads(autobench._build_freeze_contract(job, r1).read_text())
+            c2 = json.loads(autobench._build_freeze_contract(job, r2).read_text())
+            self.assertEqual(c1, c2)
+            self.assertNotIn(str(r1), json.dumps(c1))
 
     def test_worker_filters_jobs_by_gpu_and_passes_flag(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -574,11 +599,12 @@ class TemplatesStagingAndGCTests(unittest.TestCase):
                     (run_dir / 'result.json').write_text(json.dumps({'verdict': 'improved'}))
 
                 with patch('autobench.labflow_recovery_pending', return_value=False), \
-                     patch('autobench.subprocess.run', side_effect=fake_run):
+                     patch('autobench._run_managed', side_effect=fake_run):
                     autobench.run_job(db, state, gpu='1')
                 self.assertEqual(len(seen_cmds), 1)
                 self.assertIn('--gpu', seen_cmds[0])
                 self.assertIn('1', seen_cmds[0])
+                self.assertIn('--timeout', seen_cmds[0])
                 states = dict(db.execute('SELECT id, state FROM jobs').fetchall())
                 self.assertEqual(states['1' * 64], 'queued')
                 self.assertEqual(states['2' * 64], 'improved')
