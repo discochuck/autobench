@@ -22,6 +22,8 @@ class QueueTests(unittest.TestCase):
         self.state = Path(directory.name)
         self.enterContext(patch.dict(os.environ, {'LABFLOW_STATE': str(self.state / 'labflow')}))
         self.enterContext(patch('autobench._collect_environment', return_value={'platform_kind': 'test'}))
+        self.enterContext(patch('autobench.detect_labflow', return_value=(True, {'version': '0.2.0', 'protocol': 1})))
+        self.enterContext(patch('autobench.query_labflow_recovery', return_value=False))
         self.db = autobench.open_db(self.state / 'state.sqlite')
         self.addCleanup(self.db.close)
         self.key = 'huggingface.co/team/model'
@@ -81,15 +83,13 @@ class QueueTests(unittest.TestCase):
 
     def test_worker_defers_during_recovery_and_resumes_after(self):
         autobench.observe(self.db, self.key, [self.release('b', '123')], self.config)
-        marker = Path(os.environ['LABFLOW_STATE']) / 'recovery.json'
-        marker.parent.mkdir()
-        marker.write_text('{}')
-        with patch('autobench._run_managed') as adapter:
+        with patch('autobench.labflow_recovery_pending', return_value=True), \
+             patch('autobench._run_managed') as adapter:
             autobench.run_job(self.db, self.state)
             adapter.assert_not_called()
         self.assertEqual(self.db.execute('SELECT state FROM jobs').fetchone()[0], 'deferred')
-        marker.unlink()
-        with patch('autobench._run_managed', side_effect=FileNotFoundError('runner missing')) as adapter:
+        with patch('autobench.labflow_recovery_pending', return_value=False), \
+             patch('autobench._run_managed', side_effect=FileNotFoundError('runner missing')) as adapter:
             autobench.run_job(self.db, self.state)
             adapter.assert_called_once()
         self.assertEqual(self.db.execute('SELECT state FROM jobs').fetchone()[0], 'failed')
@@ -602,6 +602,7 @@ class TemplatesStagingAndGCTests(unittest.TestCase):
                     (run_dir / 'result.json').write_text(json.dumps({'verdict': 'improved'}))
 
                 with patch('autobench.labflow_recovery_pending', return_value=False), \
+                     patch('autobench.detect_labflow', return_value=(True, {'protocol': 1})), \
                      patch('autobench._collect_environment', return_value={'platform_kind': 'test'}), \
                      patch('autobench._run_managed', side_effect=fake_run):
                     autobench.run_job(db, state, gpu='1')

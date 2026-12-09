@@ -159,6 +159,8 @@ class NoiseRegistryAndCalibrationTests(unittest.TestCase):
                 (out / 'result.json').write_text(json.dumps({'verdict': 'inconclusive', 'samples': samples}))
 
             with patch('autobench._collect_environment', return_value={'platform_kind': 'test', 'gpu': {'driver_version': '1'}}), \
+                 patch('autobench.labflow_recovery_pending', return_value=False), \
+                 patch('autobench._make_local_lease', lambda st, g, **kw: autobench.LocalLease(st, g, port_probe=lambda _: False)), \
                  patch('autobench._run_managed', side_effect=fake_run):
                 autobench.run_job(db, state)
             reg_path = state / 'noise-registry.json'

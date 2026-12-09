@@ -26,6 +26,13 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from autobench_stats import ALL_VALID_VERDICTS, NoiseRegistry, evaluate_samples
 from benchmark_card import save_card, worker_metrics
 from harness.environment import collect_environment as _collect_environment
+from harness.lease import (
+    LocalLease,
+    build_labflow_command,
+    detect_labflow,
+    query_labflow_recovery,
+    recover_local,
+)
 
 AUTOBENCH_VERSION = '0.2.0'
 SCHEMA_VERSION = 2
@@ -616,7 +623,7 @@ def _find_local_weight(job, expected_size, checksum, state=None):
     local_pin = job.get('profile', {}).get('baseline', {}).get('local_path')
     if local_pin:
         candidates_paths.append(Path(local_pin).expanduser())
-    search_dirs = job.get('profile', {}).get('artifact_search_dirs', ['~/models/amd-llm'])
+    search_dirs = job.get('profile', {}).get('artifact_search_dirs', [])
     for raw_dir in search_dirs:
         directory = Path(raw_dir).expanduser()
         if directory.is_dir():
@@ -724,20 +731,29 @@ def _gpu_key(gpu=None):
     return val or 'default'
 
 
-def _should_use_labflow(profile):
+def _resolve_lease_mode(profile):
     setting = profile.get('use_labflow', 'auto')
     if isinstance(setting, bool):
-        return setting
-    return shutil.which('labflow') is not None
+        if setting:
+            return True, None
+        return False, 'use_labflow=false'
+    ok, info = detect_labflow()
+    if ok:
+        return True, None
+    return False, str(info)
+
+
+def _should_use_labflow(profile):
+    use_lf, _ = _resolve_lease_mode(profile)
+    return use_lf
 
 
 def labflow_recovery_pending(gpu=None):
-    directory = Path(os.environ.get('LABFLOW_STATE', str(Path.home() / '.local/state/labflow')))
-    key = _gpu_key(gpu)
-    if key == 'default':
-        return (directory / 'recovery.json').exists()
-    safe = ''.join(c if c.isalnum() or c in ('-', '_', ',') else '_' for c in key)
-    return (directory / f'gpu-{safe}' / 'recovery.json').exists()
+    return query_labflow_recovery(gpu=gpu)
+
+
+def _make_local_lease(state, gpu, *, pause_server=False, router_container=None):
+    return LocalLease(state, gpu=gpu, pause_server=pause_server, router_container=router_container)
 
 
 def _run_managed(argv, *, stdout=None, stderr=None, env=None, timeout=None, grace=30.0):
@@ -814,7 +830,7 @@ def _build_freeze_contract(job, run_dir):
     return contract_path
 
 
-def run_job(db, state, gpu=None):
+def run_job(db, state, gpu=None, *, pause_server=False):
     # The lock spans the reservation and report. A crash is retried in a fresh directory.
     target_gpu = _gpu_key(gpu)
     safe_gpu = ''.join(c if c.isalnum() or c in ('-', '_', ',') else '_' for c in target_gpu)
@@ -885,30 +901,53 @@ def run_job(db, state, gpu=None):
             arguments = [str(run / 'job.json'), str(run)]
             prep_timeout = profile.get('prepare_timeout_seconds', 3600) or None
             run_timeout = profile.get('timeout_seconds', 14400) or None
-            use_lf = _should_use_labflow(profile)
+            use_lf, fallback_reason = _resolve_lease_mode(profile)
+            lease_json_path = None
+            env = {key: value for key, value in os.environ.items()
+                   if key not in {'GH_TOKEN', 'HF_TOKEN', 'GITHUB_TOKEN'}}
+            env['AUTOBENCH_RUN_ID'] = f'{job_id[:12]}-{run.name}'
             if use_lf:
-                command = ['labflow', 'run', '--project', str(run), '--priority', '0']
-                if target_gpu != 'default':
-                    command += ['--gpu', target_gpu]
-                if run_timeout:
-                    command += ['--timeout', str(run_timeout)]
-                if profile.get('freeze_attempt'):
-                    contract_file = _build_freeze_contract(job, run)
-                    command += ['--freeze-contract', str(contract_file)]
-                command += ['--', *profile['command'], *arguments]
+                contract_file = _build_freeze_contract(job, run) if profile.get('freeze_attempt') else None
+                command, lease_json_path = build_labflow_command(
+                    run_dir=run,
+                    gpu=target_gpu,
+                    adapter_argv=[*profile['command'], *arguments],
+                    timeout_s=run_timeout,
+                    freeze_contract=contract_file,
+                    need_vram_mib=profile.get('need_vram_mib'),
+                )
                 outer_timeout = (run_timeout + 90) if run_timeout else None
+                env['AUTOBENCH_LEASE'] = 'labflow'
+                summary['lease'] = {'kind': 'labflow'}
             else:
                 command = [*profile['command'], *arguments]
                 outer_timeout = run_timeout
-            env = {key: value for key, value in os.environ.items()
-                   if key not in {'GH_TOKEN', 'HF_TOKEN', 'GITHUB_TOKEN'}}
+                env['AUTOBENCH_LEASE'] = 'local'
+                summary['lease'] = {'kind': 'local', 'fallback_reason': fallback_reason}
             with (run / 'worker.log').open('w') as log:
                 if preparation := profile.get('prepare'):
                     _run_managed([*preparation, *arguments], stdout=log,
                                  stderr=subprocess.STDOUT, env=env,
                                  timeout=prep_timeout)
-                _run_managed(command, stdout=log, stderr=subprocess.STDOUT,
-                             env=env, timeout=outer_timeout)
+                if use_lf:
+                    _run_managed(command, stdout=log, stderr=subprocess.STDOUT,
+                                 env=env, timeout=outer_timeout)
+                    if lease_json_path and lease_json_path.is_file():
+                        try:
+                            summary['lease']['labflow'] = json.loads(lease_json_path.read_text())
+                        except (OSError, ValueError):
+                            pass
+                else:
+                    local_lease = _make_local_lease(
+                        state,
+                        target_gpu,
+                        pause_server=bool(pause_server or profile.get('pause_server', False)),
+                        router_container=profile.get('router_container'),
+                    )
+                    with local_lease:
+                        summary['lease']['daily_driver'] = local_lease.daily_driver
+                        _run_managed(command, stdout=log, stderr=subprocess.STDOUT,
+                                     env=env, timeout=outer_timeout)
             result = json.loads((run / 'result.json').read_text())
             registry = NoiseRegistry(state / 'noise-registry.json')
             env_info = summary.get('environment') or {}
@@ -968,17 +1007,10 @@ def run_job(db, state, gpu=None):
             if result['verdict'] not in ALL_VALID_VERDICTS:
                 raise ValueError('Invalid benchmark verdict')
             summary.update(status=result['verdict'], result=result)
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError, ImportError) as error:
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, ImportError, RuntimeError) as error:
             summary['error'] = str(error)
-            log_path = run / 'worker.log'
             if isinstance(error, subprocess.CalledProcessError) and error.returncode == 75:
-                summary.update(status='deferred', error='Waiting for Labflow recovery')
-            elif isinstance(error, subprocess.CalledProcessError) and log_path.exists():
-                with log_path.open('rb') as log:
-                    log.seek(max(0, log_path.stat().st_size - 4096))
-                    tail = log.read().decode(errors='replace')
-                if 'GPU queue blocked by recovery.json' in tail or 'Recovery required before starting' in tail:
-                    summary.update(status='deferred', error='Waiting for Labflow recovery')
+                summary.update(status='deferred', error='Deferred by Labflow (exit 75)')
         if summary['status'] == 'failed' and (run / 'performance.json').exists():
             summary['partial_performance'] = json.loads((run / 'performance.json').read_text())
         summary['elapsed_seconds'] = round(time.monotonic() - started, 2)
@@ -1751,8 +1783,12 @@ def main():
     sub = parser.add_subparsers(dest='action', required=True)
     sub.add_parser('inventory', help='Scan local repos and HF cache into inventory.json')
     sub.add_parser('poll', help='Poll configured upstreams for new releases')
-    p_work = sub.add_parser('work', help='Execute one queued benchmark job via Labflow')
+    p_work = sub.add_parser('work', help='Execute one queued benchmark job (standalone or via Labflow)')
     p_work.add_argument('--gpu', default=None, help='GPU slot/index for this worker (default: single shared GPU)')
+    p_work.add_argument('--pause-server', action='store_true',
+                        help='In standalone mode, safely pause and restore a detected Docker daily-driver server')
+
+    sub.add_parser('recover', help='Restore a daily-driver server paused by standalone Autobench')
 
     p_status = sub.add_parser('status', help='Show summary counts and recent jobs')
     p_status.add_argument('--state', dest='state_filter',
@@ -1846,7 +1882,10 @@ def main():
                 write(state / 'poll-errors.json', errors)
                 print(f'Poll completed with {len(errors)} source errors')
         elif args.action == 'work':
-            run_job(db, state, gpu=args.gpu)
+            run_job(db, state, gpu=args.gpu, pause_server=args.pause_server)
+        elif args.action == 'recover':
+            res = recover_local(state)
+            print(res['message'])
         elif args.action == 'releases':
             for source, payload in db.execute('SELECT source, payload FROM releases ORDER BY source'):
                 if args.source and args.source.casefold() not in source.casefold():
