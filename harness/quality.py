@@ -1,0 +1,258 @@
+"""Quality regression checks: llama-perplexity KLD, n_probs logprob diff, greedy divergence, and NIAH matrix."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+import random
+import re
+import statistics
+import string
+import subprocess
+from typing import Any, Callable
+
+DEFAULT_KLD_MEAN_MAX = 0.005
+DEFAULT_TOP1_DROP_PP_MAX = 0.5
+
+# 20 fixed prompts for n_probs logprob comparison on engines without llama-perplexity
+QUALITY_NPROBS_PROMPTS: tuple[str, ...] = (
+    'Explain why hash tables degrade to O(n) lookup under adversarial collisions.',
+    'Write a Python function to compute the longest increasing subsequence length in O(n log n).',
+    'Summarize the difference between SQL INNER JOIN, LEFT JOIN, and FULL OUTER JOIN.',
+    'Convert the decimal number 4095 into hexadecimal and binary, showing each step.',
+    'List three causes of TCP head-of-line blocking and how QUIC mitigates them.',
+    'Given a sorted array of integers, describe binary search invariants to avoid off-by-one errors.',
+    'What is the role of the KV cache during autoregressive transformer decoding?',
+    'Explain how flash attention reduces HBM reads without changing mathematical attention outputs.',
+    'Write a concise bash pipeline to count unique IP addresses in an access log.',
+    'Contrast cooperative multitasking with preemptive thread scheduling in operating systems.',
+    'Explain why floating-point addition is not associative and give a concrete counterexample.',
+    'Describe how SQLite WAL mode allows concurrent readers while a writer appends frames.',
+    'Give an example of a deadlock involving two mutexes and show how lock ordering prevents it.',
+    'What is the difference between precision, recall, and F1 score in binary classification?',
+    'Explain why log-ratio confidence intervals are preferred for comparing throughput ratios.',
+    'Describe the memory layout differences between row-major and column-major matrices.',
+    'How does copy-on-write fork interact with reference-counted objects in CPython?',
+    'Summarize how HTTP Range requests enable resumable file downloads with SHA-256 verification.',
+    'Explain the difference between SIGTERM and SIGKILL and why process groups matter.',
+    'Describe how two one-sided tests (TOST) distinguish equivalence from an underpowered null.',
+)
+
+
+def corpus_sha256(path: str | Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def parse_llama_perplexity_kld(output: str) -> dict[str, Any]:
+    """Parse llama-perplexity --kl-divergence output into structured quality metrics."""
+    res: dict[str, Any] = {
+        'kld_mean': None,
+        'kld_p99': None,
+        'top1_agreement': None,
+        'ppl_base': None,
+        'ppl_candidate': None,
+        'ppl_ratio': None,
+    }
+    if m := re.search(r'Mean\s+KLD:\s*([0-9.eE+-]+)', output, re.I):
+        res['kld_mean'] = float(m.group(1))
+    if m := re.search(r'99%\s+quantile:\s*([0-9.eE+-]+)', output, re.I):
+        res['kld_p99'] = float(m.group(1))
+    elif m := re.search(r'p99\s*KLD[:=]\s*([0-9.eE+-]+)', output, re.I):
+        res['kld_p99'] = float(m.group(1))
+    if m := re.search(r'Same\s+top\s+(?:p|1):\s*([0-9.]+)%', output, re.I):
+        res['top1_agreement'] = round(float(m.group(1)) / 100.0, 6)
+    if m := re.search(r'Final\s+estimate:\s*PPL\s*=\s*([0-9.]+)', output, re.I):
+        res['ppl_candidate'] = float(m.group(1))
+    if m := re.search(r'Base\s+PPL\s*[:=]\s*([0-9.]+)', output, re.I):
+        res['ppl_base'] = float(m.group(1))
+    elif m := re.search(r'Mean\s+PPL\(Q\)\s*=\s*([0-9.]+).*?Mean\s+PPL\(base\)\s*=\s*([0-9.]+)', output, re.I | re.S):
+        res['ppl_candidate'] = float(m.group(1))
+        res['ppl_base'] = float(m.group(2))
+    if res['ppl_base'] and res['ppl_candidate'] and res['ppl_base'] > 0:
+        res['ppl_ratio'] = round(res['ppl_candidate'] / res['ppl_base'], 6)
+    return res
+
+
+def judge_kld(
+    metrics: dict[str, Any],
+    *,
+    kld_mean_max: float = DEFAULT_KLD_MEAN_MAX,
+    top1_drop_pp_max: float = DEFAULT_TOP1_DROP_PP_MAX,
+    baseline_top1: float = 1.0,
+) -> dict[str, Any]:
+    reasons: list[str] = []
+    kld_m = metrics.get('kld_mean')
+    top1 = metrics.get('top1_agreement')
+    if kld_m is not None and kld_m > kld_mean_max:
+        reasons.append(f'mean KLD {kld_m:.5f} > {kld_mean_max:.5f}')
+    if top1 is not None:
+        drop_pp = (baseline_top1 - top1) * 100.0
+        if drop_pp > top1_drop_pp_max:
+            reasons.append(f'top-1 agreement dropped {drop_pp:.2f}pp > {top1_drop_pp_max:.2f}pp')
+    return {
+        **metrics,
+        'thresholds': {'kld_mean_max': kld_mean_max, 'top1_drop_pp_max': top1_drop_pp_max},
+        'regressed': bool(reasons),
+        'reasons': reasons,
+    }
+
+
+def run_kld_check(
+    baseline_cmd_prefix: list[str],
+    candidate_cmd_prefix: list[str],
+    corpus_path: str | Path,
+    work_dir: str | Path,
+    *,
+    kld_mean_max: float = DEFAULT_KLD_MEAN_MAX,
+    top1_drop_pp_max: float = DEFAULT_TOP1_DROP_PP_MAX,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Run llama-perplexity --kl-divergence-base then --kl-divergence via injectable runner."""
+    run = runner or (lambda cmd, **kw: subprocess.run(cmd, capture_output=True, text=True, check=False, **kw))
+    corpus = Path(corpus_path)
+    out = Path(work_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    logits_file = out / 'baseline.kld'
+    c_sha = corpus_sha256(corpus)
+
+    base_cmd = [*baseline_cmd_prefix, '-f', str(corpus), '--kl-divergence-base', str(logits_file)]
+    try:
+        p1 = run(base_cmd, timeout=1800)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {'status': 'unavailable', 'reason': f'llama-perplexity baseline failed: {exc}', 'corpus_sha256': c_sha}
+    if p1.returncode != 0:
+        return {
+            'status': 'unavailable',
+            'reason': f'llama-perplexity baseline exited {p1.returncode}: {(p1.stderr or p1.stdout)[-300:]}',
+            'corpus_sha256': c_sha,
+        }
+
+    cand_cmd = [*candidate_cmd_prefix, '-f', str(corpus), '--kl-divergence-base', str(logits_file), '--kl-divergence']
+    try:
+        p2 = run(cand_cmd, timeout=1800)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {'status': 'unavailable', 'reason': f'llama-perplexity candidate failed: {exc}', 'corpus_sha256': c_sha}
+    if p2.returncode != 0:
+        return {
+            'status': 'unavailable',
+            'reason': f'llama-perplexity candidate exited {p2.returncode}: {(p2.stderr or p2.stdout)[-300:]}',
+            'corpus_sha256': c_sha,
+        }
+
+    parsed = parse_llama_perplexity_kld((p2.stdout or '') + '\n' + (p2.stderr or ''))
+    judged = judge_kld(parsed, kld_mean_max=kld_mean_max, top1_drop_pp_max=top1_drop_pp_max)
+    judged['status'] = 'measured'
+    judged['corpus_sha256'] = c_sha
+    return judged
+
+
+def compare_logprobs_nprobs(
+    baseline_steps: list[list[dict[str, Any]]],
+    candidate_steps: list[list[dict[str, Any]]],
+    *,
+    top1_drop_pp_max: float = DEFAULT_TOP1_DROP_PP_MAX,
+) -> dict[str, Any]:
+    """Compare n_probs=10 top-k logprobs across fixed prompts (for engines without llama-perplexity).
+
+    Each element of baseline_steps/candidate_steps is a list of token-step dicts:
+    {'top_logprobs': [{'token': str, 'logprob': float}, ...]}
+    """
+    n_total = 0
+    n_top1_same = 0
+    abs_deltas: list[float] = []
+    for b_seq, c_seq in zip(baseline_steps, candidate_steps):
+        for b_step, c_step in zip(b_seq, c_seq):
+            b_top = b_step.get('top_logprobs') or []
+            c_top = c_step.get('top_logprobs') or []
+            if not b_top or not c_top:
+                continue
+            n_total += 1
+            if b_top[0].get('token') == c_top[0].get('token'):
+                n_top1_same += 1
+            b_map = {item['token']: float(item['logprob']) for item in b_top if 'token' in item and 'logprob' in item}
+            c_map = {item['token']: float(item['logprob']) for item in c_top if 'token' in item and 'logprob' in item}
+            for tok in set(b_map) & set(c_map):
+                abs_deltas.append(abs(b_map[tok] - c_map[tok]))
+    if n_total == 0:
+        return {'status': 'unavailable', 'reason': 'no comparable n_probs steps'}
+    top1 = n_top1_same / n_total
+    drop_pp = (1.0 - top1) * 100.0
+    mean_d = statistics.mean(abs_deltas) if abs_deltas else 0.0
+    p95_d = sorted(abs_deltas)[int(0.95 * (len(abs_deltas) - 1))] if abs_deltas else 0.0
+    return {
+        'status': 'measured',
+        'steps_compared': n_total,
+        'top1_agreement': round(top1, 6),
+        'mean_abs_delta_logprob': round(mean_d, 6),
+        'p95_abs_delta_logprob': round(p95_d, 6),
+        'regressed': drop_pp > top1_drop_pp_max,
+        'reasons': [f'top-1 agreement dropped {drop_pp:.2f}pp > {top1_drop_pp_max:.2f}pp'] if drop_pp > top1_drop_pp_max else [],
+    }
+
+
+def greedy_first_divergence(baseline_texts: list[str], candidate_texts: list[str]) -> list[dict[str, Any]]:
+    """Record first character/word divergence index per prompt (informational only; never fails)."""
+    report: list[dict[str, Any]] = []
+    for idx, (b, c) in enumerate(zip(baseline_texts, candidate_texts)):
+        if b == c:
+            report.append({'prompt_index': idx, 'identical': True, 'first_char_diff': None, 'first_word_diff': None})
+            continue
+        char_i = next((i for i, (ca, cb) in enumerate(zip(b, c)) if ca != cb), min(len(b), len(c)))
+        bw, cw = b.split(), c.split()
+        word_i = next((i for i, (wa, wb) in enumerate(zip(bw, cw)) if wa != wb), min(len(bw), len(cw)))
+        report.append({'prompt_index': idx, 'identical': False, 'first_char_diff': char_i, 'first_word_diff': word_i})
+    return report
+
+
+def build_niah_prompt(
+    context_length: int,
+    depth: float,
+    *,
+    needle_template: str = 'The secret project verification code is {code}.',
+    question: str = 'What is the secret project verification code? Reply with only the code.',
+    seed: int = 1337,
+) -> tuple[str, str]:
+    """Build deterministic NIAH prompt placing a unique needle at fractional `depth`."""
+    rng = random.Random(f'{seed}:{context_length}:{depth:.3f}')
+    code = ''.join(rng.choices(string.ascii_uppercase + string.digits, k=8))
+    filler_vocab = (
+        'alpha', 'beacon', 'circuit', 'delta', 'epoch', 'frame', 'graph', 'horizon',
+        'index', 'kernel', 'lattice', 'matrix', 'node', 'orbit', 'packet', 'quartz',
+        'router', 'signal', 'tensor', 'vector', 'window', 'zenith',
+    )
+    n_words = max(40, int(context_length / 1.5))
+    words = [rng.choice(filler_vocab) for _ in range(n_words)]
+    insert_at = max(0, min(len(words), int(len(words) * depth)))
+    needle = needle_template.format(code=code)
+    words.insert(insert_at, f'. {needle} ')
+    prompt = f'[niah {context_length}@{depth:.2f}] ' + ' '.join(words) + f'\n\n{question}'
+    return prompt, code
+
+
+def run_niah_matrix(
+    query_fn: Callable[[str], str],
+    suite: dict[str, Any],
+    *,
+    seed: int = 1337,
+) -> list[dict[str, Any]]:
+    """Execute suites/niah.toml across depths x context_lengths."""
+    depths = [float(d) for d in suite.get('depths', [0.1, 0.5, 0.9])]
+    lengths = [int(l) for l in suite.get('context_lengths', [8192, 32768])]
+    needle_tpl = suite.get('needle_template', 'The secret project verification code is {code}.')
+    question = suite.get('question', 'What is the secret project verification code? Reply with only the code.')
+    rows: list[dict[str, Any]] = []
+    for length in lengths:
+        for depth in depths:
+            prompt, code = build_niah_prompt(
+                length, depth, needle_template=needle_tpl, question=question, seed=seed
+            )
+            answer = str(query_fn(prompt) or '')
+            passed = code in answer
+            rows.append({
+                'length': length,
+                'depth': depth,
+                'expected': code,
+                'observed': answer.strip()[:64],
+                'passed': passed,
+            })
+    return rows

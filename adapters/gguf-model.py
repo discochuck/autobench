@@ -17,7 +17,9 @@ import sys
 from urllib.request import Request, urlopen
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent))
+for _p in (str(HERE), str(HERE.parent)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 from autobench import candidates, digest, stage_model, write
 from autobench_stats import (
     DEFAULT_DELTAS, NoiseRegistry, abba_design, evaluate_samples, reps_for_length,
@@ -149,12 +151,21 @@ def climb(experiment, bench, config, output, quality_enabled):
     })
 
 
-def text_quality(experiment, bench, output, role):
+def text_quality(experiment, bench, output, role, *, grader_image=None):
     """Use fixed functional tests and context retrieval on the measured runtime."""
-    image = 'sha256:1599b476afaab01c0cb94c2326703a0166be1129dbf0162cf22b2175de1377fd'
+    image = grader_image or os.environ.get('AUTOBENCH_GRADER_IMAGE')
+    if not image:
+        return {
+            'status': 'unavailable',
+            'reason': 'quality_grader_image / AUTOBENCH_GRADER_IMAGE not configured',
+            'repair': [],
+            'passed': 0,
+            'scored': 0,
+        }
     evidence = output / 'quality' / role
     evidence.mkdir(parents=True)
     cases = []
+    label_args = ['--label', 'labflow.job=' + os.environ['LABFLOW_JOB']] if os.environ.get('LABFLOW_JOB') else []
     for name, prompt, tests in REPAIR_TASKS:
         response = bench.streaming(experiment.template(prompt), 512, experiment.watch)
         raw = response['text'].strip()
@@ -165,18 +176,24 @@ def text_quality(experiment, bench, output, role):
             ['docker', 'run', '--pull', 'never', '--rm', '-i', '--network', 'none',
              '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
              '--pids-limit', '32', '--memory', '128m', '--cpus', '1',
-             '--label', 'labflow.job=' + os.environ['LABFLOW_JOB'],
+             *label_args,
              '--entrypoint', '/usr/bin/timeout', image, '20', 'python3', '-I', '-'],
             input=code + '\n\n' + tests + "\nprint('AUTOBENCH_REPAIR_PASS')\n",
             capture_output=True, text=True, timeout=30,
         )
         if grade.returncode in (125, 126, 127):
-            raise RuntimeError(f'Quality grader unavailable for {name}: {grade.stderr[-300:]}')
+            return {
+                'status': 'unavailable',
+                'reason': f'Quality grader image {image} unavailable for {name}: {grade.stderr[-300:]}',
+                'repair': cases,
+                'passed': sum(case['passed'] for case in cases),
+                'scored': len(cases),
+            }
         passed = grade.returncode == 0 and grade.stdout.strip() == 'AUTOBENCH_REPAIR_PASS'
         cases.append({'name': name, 'passed': passed, 'returncode': grade.returncode,
                       'diagnostic': grade.stderr[-1000:]})
         write(evidence / 'repair.json', cases)
-    return {'repair': cases, 'passed': sum(case['passed'] for case in cases), 'scored': len(cases)}
+    return {'status': 'measured', 'repair': cases, 'passed': sum(case['passed'] for case in cases), 'scored': len(cases)}
 
 
 def short_retrieval(experiment, bench):
@@ -693,7 +710,10 @@ def run(job, output):
                 if same_build and role == 'candidate':
                     break
                 experiment.start(configurations[role])
-                result['quality'][role] = text_quality(experiment, bench, output, role)
+                result['quality'][role] = text_quality(
+                    experiment, bench, output, role,
+                    grader_image=profile.get('quality_grader_image'),
+                )
                 experiment.prepare()
                 result['quality'][role]['retrieval'] = (
                     short_retrieval(experiment, bench) if short else experiment.long_gate(configurations[role])

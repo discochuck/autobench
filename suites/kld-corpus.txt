@@ -1,0 +1,57 @@
+# Autobench Deterministic KLD Evaluation Corpus (v1)
+# Fixed synthetic technical corpus spanning systems prose, algorithms, SQL, JSON, and math.
+# Do not modify in-place without updating corpus_sha256 baselines.
+
+Section 1: Systems Architecture and Memory Hierarchy
+Modern discrete graphics processors combine high-bandwidth on-package memory with deeply pipelined compute units. During autoregressive language model decoding, each emitted token requires streaming every active weight tensor from device memory once per forward step, while attention layers additionally read every cached key and value vector across the populated context length. Consequently, short-context single-user decoding is predominantly memory-bandwidth bound, whereas long-context prompt ingestion becomes compute-bound in the projection and attention kernels. When a desktop compositor shares the same physical adapter under a display driver model, VRAM oversubscription does not always surface as an immediate out-of-memory error; instead, allocations may be silently demoted across the PCI Express bus into shared host memory, producing severe latency regressions that look superficially like engine slowdowns.
+
+Section 2: Algorithmic Invariants and Python Reference Code
+```python
+def merge_intervals(intervals: list[tuple[int, int]]) -> list[list[int]]:
+    if not intervals:
+        return []
+    ordered = sorted((min(a, b), max(a, b)) for a, b in intervals)
+    merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
+    for start, end in ordered[1:]:
+        if start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1][1] = end
+        else:
+            merged.append([start, end])
+    return merged
+
+
+def binary_search_left(values: list[int], target: int) -> int:
+    lo, hi = 0, len(values)
+    while lo < hi:
+        mid = lo + (hi - lo) // 2
+        if values[mid] < target:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+```
+
+Section 3: Relational Queries and Aggregation Semantics
+```sql
+WITH customer_totals AS (
+    SELECT
+        o.customer_id,
+        COUNT(DISTINCT o.order_id) AS order_count,
+        SUM(li.quantity * li.unit_price_cents) AS gross_cents
+    FROM orders AS o
+    INNER JOIN line_items AS li ON li.order_id = o.order_id
+    WHERE o.status = 'settled'
+      AND o.created_at >= '2026-01-01T00:00:00Z'
+    GROUP BY o.customer_id
+)
+SELECT customer_id, order_count, gross_cents
+FROM customer_totals
+ORDER BY gross_cents DESC, customer_id ASC
+LIMIT 10;
+```
+
+Section 4: Structured Telemetry Schema and Statistical Methodology
+{"schema_version": 2, "design": {"blocks": 2, "order": ["baseline", "candidate", "candidate", "baseline"], "alpha": 0.05, "power": 0.8}, "thresholds": {"decode_delta": 0.03, "prefill_delta": 0.03, "ttft_delta": 0.05, "kld_mean_max": 0.005}}
+
+When evaluating two engine revisions on a single workstation, individual token repetitions within a single server launch are pseudo-replicates because they share memory placement, allocator state, and thermal baseline. Valid statistical inference therefore treats the server launch as the unit of replication, pairs baseline and candidate launches inside counterbalanced ABBA blocks, and computes confidence intervals on log-ratios. Two one-sided tests (TOST) separate genuine equivalence within a declared indifference band from an underpowered null result, and every reported summary must publish its minimum detectable effect (MDE) alongside sample counts and environment fingerprints.
