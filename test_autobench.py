@@ -364,7 +364,7 @@ class TemplatesStagingAndGCTests(unittest.TestCase):
             autobench.observe(db, key, [{'revision': 'b' * 40, 'label': 'v1'}], cfg)
             autobench.observe(db, key, [{'revision': 'c' * 40, 'label': 'v2'}], cfg)
             states = dict(db.execute('SELECT json_extract(payload, "$.release.label"), state FROM jobs').fetchall())
-            self.assertEqual(states, {'v1': 'cancelled', 'v2': 'queued'})
+            self.assertEqual(states, {'v1': 'skipped', 'v2': 'queued'})
 
     def test_stage_model_reuses_local_weight_and_resumes_range_download(self):
         import hashlib

@@ -23,6 +23,7 @@ import uuid
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from autobench_stats import ALL_VALID_VERDICTS, NoiseRegistry, evaluate_samples
 from benchmark_card import save_card, worker_metrics
 from harness.environment import collect_environment as _collect_environment
 
@@ -459,7 +460,7 @@ def observe(db, key, releases, config):
                         )
                         if (not old_is_baseline and old_job.get('source') == key
                                 and old_job.get('profile', {}).get('command') == profile.get('command')):
-                            db.execute("UPDATE jobs SET state='cancelled', updated=? WHERE id=?",
+                            db.execute("UPDATE jobs SET state='skipped', updated=? WHERE id=?",
                                        (time.time(), old_id))
 
 
@@ -909,7 +910,62 @@ def run_job(db, state, gpu=None):
                 _run_managed(command, stdout=log, stderr=subprocess.STDOUT,
                              env=env, timeout=outer_timeout)
             result = json.loads((run / 'result.json').read_text())
-            if result['verdict'] not in {'improved', 'regressed', 'inconclusive', 'blocked'}:
+            registry = NoiseRegistry(state / 'noise-registry.json')
+            env_info = summary.get('environment') or {}
+            fp_details = {
+                'platform_kind': env_info.get('platform_kind'),
+                'os_build': env_info.get('os_build'),
+                'driver_version': (env_info.get('gpu') or {}).get('driver_version'),
+                'gpu_name': (env_info.get('gpu') or {}).get('name'),
+                'kernel': env_info.get('kernel'),
+            }
+            host_fp = NoiseRegistry.fingerprint_hash(fp_details)
+            model_sha = (profile.get('baseline') or {}).get('model_sha256') or (profile.get('baseline') or {}).get('sha256') or 'any'
+            if result.get('samples') and not result.get('summary'):
+                ev = evaluate_samples(
+                    result['samples'],
+                    noise_registry=registry,
+                    host_fp=host_fp,
+                    engine=job.get('source', 'unknown'),
+                    model_sha=model_sha,
+                    current_fingerprint=fp_details,
+                    same_build=(release.get('revision') == baseline.get('revision')),
+                    effective_match=(result.get('config') or {}).get('effective_match', True),
+                    contention_invalid=bool((result.get('contention') or {}).get('invalid')),
+                )
+                result['summary'] = ev['summary']
+                result['verdict_block'] = ev['verdict']
+                if 'verdict' not in result:
+                    result['verdict'] = ev['verdict']['overall']
+            if profile.get('calibrate') or (release.get('revision') == baseline.get('revision')):
+                updated_reg = False
+                if bs := result.get('baseline_spread'):
+                    for m_name, m_info in bs.items():
+                        vals = [v for v in m_info.get('samples', []) if isinstance(v, (int, float)) and v > 0]
+                        if len(vals) >= 2:
+                            registry.record_aa_launch_medians(
+                                host_fp, job.get('source', 'unknown'), model_sha, m_name, None, vals,
+                                fingerprint_details=fp_details,
+                            )
+                            updated_reg = True
+                if raw_samples := result.get('samples'):
+                    from collections import defaultdict
+                    by_ml = defaultdict(lambda: defaultdict(list))
+                    for s in raw_samples:
+                        if isinstance(s.get('value'), (int, float)) and s['value'] > 0:
+                            by_ml[(str(s['metric']), s.get('length'))][int(s.get('launch', 1))].append(float(s['value']))
+                    import statistics as _st
+                    for (m_name, m_len), lmap in by_ml.items():
+                        meds = [_st.median(vs) for _, vs in sorted(lmap.items())]
+                        if len(meds) >= 2:
+                            registry.record_aa_launch_medians(
+                                host_fp, job.get('source', 'unknown'), model_sha, m_name, m_len, meds,
+                                fingerprint_details=fp_details,
+                            )
+                            updated_reg = True
+                if updated_reg:
+                    registry.save()
+            if result['verdict'] not in ALL_VALID_VERDICTS:
                 raise ValueError('Invalid benchmark verdict')
             summary.update(status=result['verdict'], result=result)
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, ImportError) as error:
@@ -1587,7 +1643,7 @@ def cmd_cancel(db, args):
 
 
 def cmd_retry(db, args):
-    retryable = {'failed', 'cancelled', 'deferred'}
+    retryable = {'failed', 'cancelled', 'deferred', 'skipped'}
     targets = []
     if args.jobs:
         for job_id in resolve_job_ids(db, args.jobs):
@@ -1662,6 +1718,32 @@ def cmd_enqueue(db, config, args):
     print(f'queued {job_id[:8]}  {key}  {release.get("label")} ({release.get("revision")[:12]})')
 
 
+def cmd_calibrate(db, config, args):
+    """Queue an A/A baseline calibration job to populate/refresh noise-registry.json."""
+    runnable = [p for p in config.get('profiles', []) if p.get('command')]
+    query = args.profile.casefold()
+    matches = [p for p in runnable if query in (p.get('watch') or p['source']).casefold()]
+    if not matches:
+        raise SystemExit(f'No runnable profile matches {args.profile!r}')
+    if len(matches) > 1:
+        names = ', '.join(p.get('watch') or p['source'] for p in matches)
+        raise SystemExit(f'Multiple profiles match {args.profile!r}: {names}')
+    profile = dict(matches[0], calibrate=True, blocks=max(2, int(args.blocks)))
+    source_key = profile.get('watch')
+    if not source_key:
+        raise SystemExit('Profile lacks a concrete watch key for calibration')
+    rev = profile['baseline']['revision']
+    label = f'calibrate-{rev[:8]}-{int(time.time())}'
+    release = {'revision': rev, 'label': label}
+    identity = digest([rev, label])
+    job = {'source': source_key, 'release': release, 'profile': profile}
+    job_id = digest([source_key, identity, profile])
+    with db:
+        db.execute('INSERT OR REPLACE INTO jobs VALUES (?, ?, ?, ?)',
+                   (job_id, json.dumps(job), 'queued', time.time()))
+    print(f'queued calibration {job_id[:8]}  {source_key}  {label} ({rev[:12]}, blocks={profile["blocks"]})')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, default=Path(__file__).with_name('sources.toml'))
@@ -1675,6 +1757,7 @@ def main():
     p_status = sub.add_parser('status', help='Show summary counts and recent jobs')
     p_status.add_argument('--state', dest='state_filter',
                           choices=['queued', 'running', 'deferred', 'improved', 'regressed',
+                                   'faster', 'slower', 'no_change', 'invalid', 'skipped',
                                    'inconclusive', 'blocked', 'failed', 'cancelled'])
     p_status.add_argument('--source', help='Filter by source substring')
     p_status.add_argument('--limit', type=int, default=30, help='Max rows to show (0 for all)')
@@ -1713,6 +1796,10 @@ def main():
     p_enqueue.add_argument('--baseline', action='store_true', help='Queue a pinned baseline repeatability run')
     p_enqueue.add_argument('--revision', help='Explicit 40-char commit SHA (defaults to latest observed)')
     p_enqueue.add_argument('--label', help='Optional label when supplying a baseline or unobserved revision')
+
+    p_cal = sub.add_parser('calibrate', help='Queue an A/A calibration run to populate the noise registry')
+    p_cal.add_argument('profile', help='Substring matching a runnable profile')
+    p_cal.add_argument('--blocks', type=int, default=2, help='Number of ABBA blocks (default: 2)')
 
     p_releases = sub.add_parser('releases', help='List observed upstream releases')
     p_releases.add_argument('--source', help='Filter by source substring')
@@ -1796,6 +1883,8 @@ def main():
             cmd_retry(db, args)
         elif args.action == 'enqueue':
             cmd_enqueue(db, config, args)
+        elif args.action == 'calibrate':
+            cmd_calibrate(db, config, args)
         elif args.action == 'gc':
             if not args.prune_runs and args.max_artifact_gb is None:
                 args.prune_runs = True
