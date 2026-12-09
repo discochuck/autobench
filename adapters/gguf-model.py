@@ -19,6 +19,9 @@ from urllib.request import Request, urlopen
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from autobench import candidates, digest, stage_model, write
+from autobench_stats import (
+    DEFAULT_DELTAS, NoiseRegistry, abba_design, evaluate_samples, reps_for_length,
+)
 from benchmark_workloads import (
     Checkpoints, REPAIR_TASKS, baseline_spread, judge_gguf_screen, percentile, quality_suite_passed,
 )
@@ -76,10 +79,12 @@ def climb(experiment, bench, config, output, quality_enabled):
         texts = [sample['text'] for sample in trial['samples']]
         equivalent = all(texts == [sample['text'] for sample in control['samples']]
                          for control in controls)
+        dec_tol = 1.0 - DEFAULT_DELTAS['decode']['delta']
+        ttft_tol = 1.0 + DEFAULT_DELTAS['ttft']['delta']
         accepted = equivalent and all(
             target[metric] >= reference[metric] * 1.05
-            and all(target[key] >= reference[key] * .97 for key in ('prefill4k', 'prefill8k', 'decode'))
-            and target['ttft'] <= reference['ttft'] * 1.10
+            and all(target[key] >= reference[key] * dec_tol for key in ('prefill4k', 'prefill8k', 'decode'))
+            and target['ttft'] <= reference['ttft'] * ttft_tol
             for reference in references
         )
         return {'accepted': accepted, 'greedy_equivalent': equivalent,
@@ -241,12 +246,14 @@ def tuning_sweep(experiment, bench, output, config, specs, target_length):
         rate = lambda row: row['prefills'][str(target_length)]['timings']['prompt_per_second']
         texts = lambda row: [sample['text'] for sample in row['samples']]
         controls = [control, right]
+        dec_tol = 1.0 - DEFAULT_DELTAS['decode']['delta']
+        ttft_tol = 1.0 + DEFAULT_DELTAS['ttft']['delta']
         accepted = (
             texts(sample) == texts(control) == texts(right)
             and sample['memory']['full_benchmark_headroom_passed']
             and all(rate(sample) >= rate(row) * 1.05
-                    and sample['c1_decode'] >= row['c1_decode'] * .97
-                    and sample['ttft_short_s'] <= row['ttft_short_s'] * 1.10
+                    and sample['c1_decode'] >= row['c1_decode'] * dec_tol
+                    and sample['ttft_short_s'] <= row['ttft_short_s'] * ttft_tol
                     for row in controls)
         )
         decisions.append({'name': label, 'passed': accepted, 'arguments': trial['args'],
@@ -281,7 +288,8 @@ def run(job, output):
     else:
         prefill_lengths = (512, 2048) if short else (4096, 8192)
     decode_tokens = 48 if short else 192
-    context_decode_tokens = int(profile.get('context_decode_tokens', 1))
+    context_decode_tokens = int(profile.get('context_decode_tokens', 128))
+    soak_s = float(profile.get('soak_s', 0))
     power = bench.power()
 
     def stream(tokens, count, watch, trace=False, ignore_eos=False):
@@ -294,6 +302,7 @@ def run(job, output):
             payload['return_tokens'] = True
         start = time.monotonic()
         first_token = None
+        token_times = []
         chunks = []
         request = Request(bench.BASE + '/completion', data=json.dumps(payload).encode(),
                           headers={'Content-Type': 'application/json'})
@@ -309,10 +318,13 @@ def run(job, output):
                         event = json.loads(line[5:])
                         if event.get('error'):
                             raise RuntimeError(str(event['error']))
-                        if first_token is None and event.get('tokens'):
-                            first_token = time.monotonic() - start
+                        now_t = time.monotonic() - start
+                        if event.get('tokens') or event.get('content'):
+                            if first_token is None:
+                                first_token = now_t
+                            token_times.append(now_t)
                         if trace and event.get('content'):
-                            chunks.append(time.monotonic() - start)
+                            chunks.append(now_t)
                         if event.get('stop'):
                             final = event
             finally:
@@ -320,6 +332,7 @@ def run(job, output):
                     watch.responses.discard(response)
         watch.check()
         timings = final.get('timings', {})
+        itls = [b - a for a, b in zip(token_times, token_times[1:]) if b >= a]
         if trace:
             if not chunks or not timings.get('predicted_n'):
                 raise RuntimeError('Serving probe returned no streamed completion')
@@ -328,7 +341,12 @@ def run(job, output):
                     'mean_decode_token_s': timings.get('predicted_ms', 0) / (1000 * timings['predicted_n'])}
         if not timings.get('prompt_ms'):
             raise RuntimeError('Prefill probe returned no prompt timing')
-        return {'timings': timings, 'ttft_s': first_token}
+        return {
+            'timings': timings,
+            'ttft_s': first_token,
+            'itl_p50_s': percentile(itls, 0.5) if itls else None,
+            'itl_p95_s': percentile(itls, 0.95) if itls else None,
+        }
 
     bench.streaming = stream
     image_file = output / 'images.json'
@@ -453,8 +471,11 @@ def run(job, output):
             effective_cfg = parse_effective_config(props, startup_log, requested_args=config.get('args'))
             sys_info = parse_system_info(startup_log)
             self.prepare()
+            if soak_s > 0:
+                time.sleep(soak_s)
             stream(self.panels[0], 32, self.watch)
             stream(self.short, 8, self.watch)
+            sentinel_start = decode(self.panels[0], 64, self.watch, ignore_eos=True)['timings']['predicted_per_second']
             periods = [phase('ttft', lambda: [stream(self.short, 8, self.watch) for _ in range(6)])]
 
             def decode_panel():
@@ -474,16 +495,12 @@ def run(job, output):
                 n_tok = int(length)
                 fixed_reps = profile.get('prefill_repeats')
                 if fixed_reps is not None:
-                    reps, do_warmup = int(fixed_reps), True
-                elif n_tok > 65536:
-                    reps, do_warmup = 1, False
-                elif n_tok >= 32768:
-                    reps, do_warmup = 2, False
+                    warmups, reps = 1, max(2, int(fixed_reps))
                 else:
-                    reps, do_warmup = 3, True
+                    warmups, reps = reps_for_length(n_tok)
 
-                def prefill_set(tokens=tokens, n_tok=n_tok, reps=reps, do_warmup=do_warmup):
-                    if do_warmup:
+                def prefill_set(tokens=tokens, n_tok=n_tok, reps=reps, warmups=warmups):
+                    for _ in range(warmups):
                         stream(tokens, 1, self.watch)
                     probes = [
                         stream(tokens, context_decode_tokens, self.watch, ignore_eos=True)
@@ -500,6 +517,15 @@ def run(job, output):
                 summary_timings = {
                     'prompt_per_second': statistics.median(row['timings']['prompt_per_second'] for row in probes),
                 }
+                ttft_vals = [row['ttft_s'] for row in probes if row.get('ttft_s') is not None]
+                if ttft_vals:
+                    summary_timings['ttft_s'] = statistics.median(ttft_vals)
+                itl50_vals = [row['itl_p50_s'] for row in probes if row.get('itl_p50_s') is not None]
+                itl95_vals = [row['itl_p95_s'] for row in probes if row.get('itl_p95_s') is not None]
+                if itl50_vals:
+                    summary_timings['itl_p50_s'] = statistics.median(itl50_vals)
+                if itl95_vals:
+                    summary_timings['itl_p95_s'] = statistics.median(itl95_vals)
                 decode_rates = [
                     row['timings']['predicted_per_second']
                     for row in probes
@@ -507,7 +533,9 @@ def run(job, output):
                 ]
                 if decode_rates:
                     summary_timings['predicted_per_second'] = statistics.median(decode_rates)
-                prefills[length] = {'samples': probes, 'timings': summary_timings}
+                prefills[length] = {'samples': probes, 'timings': summary_timings, 'memory': period['memory']}
+            sentinel_end = decode(self.panels[0], 64, self.watch, ignore_eos=True)['timings']['predicted_per_second']
+            sentinel_drift_pct = abs(sentinel_end - sentinel_start) / max(sentinel_start, 1e-9) * 100.0
             memory = self.watch.summary(memory_start)
             for period in periods:
                 sample = period['memory']
@@ -522,6 +550,8 @@ def run(job, output):
                 'ttft_short_s': statistics.median(r['ttft_s'] for r in ttft), 'prefills': prefills,
                 'power_scheme': power, 'memory': memory, 'ok': True,
                 'effective_config': effective_cfg, 'system_info': sys_info,
+                'sentinel_start_toks': sentinel_start, 'sentinel_end_toks': sentinel_end,
+                'sentinel_drift_pct': round(sentinel_drift_pct, 3),
             }
             self.rows.append(row)
             with (output / 'ledger.jsonl').open('a') as ledger:

@@ -3,7 +3,18 @@
 import json
 import re
 import statistics
+import sys
 from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+from autobench_stats import (
+    DEFAULT_DELTAS,
+    NoiseRegistry,
+    evaluate_samples,
+    legacy_verdict,
+)
 
 
 def percentile(values, fraction):
@@ -53,7 +64,7 @@ def quality_suite_passed(suite):
 
 def judge_bracket(comparisons, *, same_build=False, quality_regressed=False,
                   quality_both_failed=False, headroom_regressed=False, screen_label='screen'):
-    """Judge a candidate against (before, after) bracket controls.
+    """DEPRECATED legacy 3-arm bracket fallback; prefer autobench_stats.evaluate_samples.
 
     Each item in ``comparisons`` is a tuple:
     ``(name, candidate, before, after, mode, improve_margin, regress_margin)``
@@ -130,29 +141,10 @@ def judge_bracket(comparisons, *, same_build=False, quality_regressed=False,
 
 
 def judge_gguf_screen(before, candidate, after, prefill_lengths, *,
-                      same_build=False, quality=None, context_size=12288):
-    comparisons = [
-        ('decode', candidate['c1_decode'], before['c1_decode'], after['c1_decode'], 'higher', 0.05, 0.03),
-        ('ttft', candidate['ttft_short_s'], before['ttft_short_s'], after['ttft_short_s'], 'lower', 0.10, 0.10),
-    ]
-    for length in prefill_lengths:
-        prefix = f'{length // 1024}K' if length >= 1024 else f'{length}-tok'
-        key = str(length)
-        comparisons.append((
-            f'{prefix} prefill',
-            candidate['prefills'][key]['timings']['prompt_per_second'],
-            before['prefills'][key]['timings']['prompt_per_second'],
-            after['prefills'][key]['timings']['prompt_per_second'],
-            'higher', 0.05, 0.03,
-        ))
-        if all(r['prefills'][key]['timings'].get('predicted_per_second') for r in (before, candidate, after)):
-            comparisons.append((
-                f'{prefix} decode',
-                candidate['prefills'][key]['timings']['predicted_per_second'],
-                before['prefills'][key]['timings']['predicted_per_second'],
-                after['prefills'][key]['timings']['predicted_per_second'],
-                'higher', 0.05, 0.03,
-            ))
+                      same_build=False, quality=None, context_size=12288,
+                      samples=None, noise_registry=None, host_fp='default',
+                      engine='llama.cpp', model_sha='any', effective_match=True,
+                      contention_invalid=False):
     cand_headroom = candidate.get('memory', {}).get('full_benchmark_headroom_passed', True)
     ctrl_headroom = all(r.get('memory', {}).get('full_benchmark_headroom_passed', True) for r in (before, after))
     headroom_regressed = ctrl_headroom and not cand_headroom
@@ -163,6 +155,49 @@ def judge_gguf_screen(before, candidate, after, prefill_lengths, *,
         base_ok = quality_suite_passed(quality['baseline']) if 'baseline' in quality else True
         quality_regressed = base_ok and not cand_ok
         quality_both_failed = (not base_ok) and (not cand_ok)
+
+    if samples is not None:
+        ev = evaluate_samples(
+            samples,
+            noise_registry=noise_registry,
+            host_fp=host_fp,
+            engine=engine,
+            model_sha=model_sha,
+            same_build=same_build,
+            effective_match=effective_match,
+            contention_invalid=contention_invalid,
+            quality_regressed=quality_regressed,
+            headroom_regressed=headroom_regressed,
+        )
+        verdict = ev['verdict']['overall']
+        reason = '; '.join(ev['verdict']['reasons'])
+        return verdict, reason, ev
+
+    decode_d = DEFAULT_DELTAS['decode']['delta']
+    prefill_d = DEFAULT_DELTAS['prefill']['delta']
+    ttft_d = DEFAULT_DELTAS['ttft']['delta']
+    comparisons = [
+        ('decode', candidate['c1_decode'], before['c1_decode'], after['c1_decode'], 'higher', 0.05, decode_d),
+        ('ttft', candidate['ttft_short_s'], before['ttft_short_s'], after['ttft_short_s'], 'lower', 0.10, max(0.10, ttft_d)),
+    ]
+    for length in prefill_lengths:
+        prefix = f'{length // 1024}K' if length >= 1024 else f'{length}-tok'
+        key = str(length)
+        comparisons.append((
+            f'{prefix} prefill',
+            candidate['prefills'][key]['timings']['prompt_per_second'],
+            before['prefills'][key]['timings']['prompt_per_second'],
+            after['prefills'][key]['timings']['prompt_per_second'],
+            'higher', 0.05, prefill_d,
+        ))
+        if all(r['prefills'][key]['timings'].get('predicted_per_second') for r in (before, candidate, after)):
+            comparisons.append((
+                f'{prefix} decode',
+                candidate['prefills'][key]['timings']['predicted_per_second'],
+                before['prefills'][key]['timings']['predicted_per_second'],
+                after['prefills'][key]['timings']['predicted_per_second'],
+                'higher', 0.05, decode_d,
+            ))
     ctx_k = f'{context_size // 1024}K' if context_size >= 1024 else str(context_size)
     return judge_bracket(
         comparisons, same_build=same_build,
@@ -178,18 +213,21 @@ def judge_audio_screen(before_samples, candidate_samples, after_samples, *,
         vals = [row[field] for row in rows if field in row and row[field] is not None]
         return statistics.median(vals) if vals else None
 
+    rtf_d = DEFAULT_DELTAS['rtf']['delta']
+    fa_d = DEFAULT_DELTAS['first_audio']['delta']
+    wer_d = DEFAULT_DELTAS['wer']['delta']
     comparisons = [
         ('RTF', med(candidate_samples, 'rtf'), med(before_samples, 'rtf'),
-         med(after_samples, 'rtf'), 'lower', 0.05, 0.05),
+         med(after_samples, 'rtf'), 'lower', rtf_d, rtf_d),
     ]
     if audio_task == 'synthesis':
         comparisons.append((
             'first audio', med(candidate_samples, 'first_audio_seconds'),
             med(before_samples, 'first_audio_seconds'),
-            med(after_samples, 'first_audio_seconds'), 'lower', 0.05, 0.05,
+            med(after_samples, 'first_audio_seconds'), 'lower', fa_d, fa_d,
         ))
     if candidate_wer is not None and before_wer is not None and after_wer is not None:
-        comparisons.append(('WER', candidate_wer, before_wer, after_wer, 'lower_abs', 0.02, 0.02))
+        comparisons.append(('WER', candidate_wer, before_wer, after_wer, 'lower_abs', wer_d, wer_d))
     return judge_bracket(comparisons, same_build=same_revision, screen_label='CPU audio screen')
 
 

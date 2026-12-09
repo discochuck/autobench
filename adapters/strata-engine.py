@@ -407,30 +407,36 @@ def run(job, output):
         if running:
             subprocess.run(['docker', 'stop', '-t', '120', ROUTER], check=True, timeout=140)
 
+        # Symmetric speed arms first: no retrieval during speed timing.
         arms = [
-            ('control-before', staging['baseline_exe'], True),
-            ('candidate', staging['candidate_exe'], not same_build),
-            ('control-after', staging['baseline_exe'], False),
+            ('control-before', staging['baseline_exe']),
+            ('candidate', staging['candidate_exe']),
+            ('control-after', staging['baseline_exe']),
         ]
         rows = []
-        for label, exe_path, do_retrieval in arms:
+        for label, exe_path in arms:
             row = measure_arm(
                 Path(exe_path), Path(staging['model']), tok, template, InklingDialect,
                 label=label, ctx=ctx, prefill_lengths=prefill_lengths,
                 decode_tokens=decode_tokens, context_decode_tokens=context_decode_tokens,
-                run_retrieval=do_retrieval, arm_dir=output / label, extra_args=extra_args,
+                run_retrieval=False, arm_dir=output / label, extra_args=extra_args,
             )
             rows.append(row)
             with (output / 'ledger.jsonl').open('a') as ledger:
                 ledger.write(json.dumps(row) + '\n')
             write(output / 'progress.json', {'stage': 'screening', 'last': label, 'completed_runs': len(rows)})
 
+        # Run retrieval after all speed arms complete.
+        quality = {}
+        for role, exe_path in [('baseline', staging['baseline_exe']), *([] if same_build else [('candidate', staging['candidate_exe'])])]:
+            q_row = measure_arm(
+                Path(exe_path), Path(staging['model']), tok, template, InklingDialect,
+                label=f'quality-{role}', ctx=ctx, prefill_lengths=[],
+                decode_tokens=16, context_decode_tokens=1,
+                run_retrieval=True, arm_dir=output / f'quality-{role}', extra_args=extra_args,
+            )
+            quality[role] = {'status': 'not_measured', 'retrieval': q_row['retrieval']}
         before, candidate, after = rows
-        quality = {
-            'baseline': {'status': 'not_measured', 'retrieval': before['retrieval']},
-        }
-        if not same_build:
-            quality['candidate'] = {'status': 'not_measured', 'retrieval': candidate['retrieval']}
         write(output / 'quality.json', quality)
 
         measured = [
@@ -460,7 +466,7 @@ def run(job, output):
             'quality': quality,
             'reason': reason,
             'verdict_details': verdict_details,
-            'attempts': [label for label, _, _ in arms],
+            'attempts': [label for label, _ in arms],
         })
     finally:
         try:

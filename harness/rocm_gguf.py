@@ -441,17 +441,21 @@ optimistic. These are practical estimates, not guaranteed physical bounds.
 
 
 def assess(trial, left, right):
+    from autobench_stats import DEFAULT_DELTAS
+    dec_min = 1.0 - DEFAULT_DELTAS['decode']['delta']
+    pre_min = 1.0 - DEFAULT_DELTAS['prefill']['delta']
+    ttft_max = 1.0 + DEFAULT_DELTAS['ttft']['delta']
     ratios=[trial['c1_decode']/control['c1_decode'] for control in (left,right)]
     regressions=[]
     for metric in ('4096','8192'):
-        if any(trial['prefills'][metric]['timings']['prompt_per_second'] < .97*control['prefills'][metric]['timings']['prompt_per_second'] for control in (left,right)):
+        if any(trial['prefills'][metric]['timings']['prompt_per_second'] < pre_min*control['prefills'][metric]['timings']['prompt_per_second'] for control in (left,right)):
             regressions.append('prefill_'+metric)
-    if any(trial['ttft_short_s'] > 1.03*control['ttft_short_s'] for control in (left,right)):
+    if any(trial['ttft_short_s'] > ttft_max*control['ttft_short_s'] for control in (left,right)):
         regressions.append('ttft_short')
     equivalent=all(a['text']==b['text'] for a,b in zip(trial['samples'],right['samples']))
     return {'speed_ratios':ratios,'regressions':regressions,
             'greedy_panel_equivalent':equivalent,
-            'accepted':min(ratios)>1.02 and not regressions and equivalent}
+            'accepted':min(ratios)> (1.0 + (1.0 - dec_min)) and not regressions and equivalent}
 
 
 def main():

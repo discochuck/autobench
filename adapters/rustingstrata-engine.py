@@ -409,23 +409,25 @@ def run(job, output):
             subprocess.run(['docker', 'stop', '-t', '120', ROUTER], check=True, timeout=140)
         start_sensor()
 
+        # Symmetric speed arms first: retrieval runs after all speed arms complete.
         arms = [
-            ('control-before', staging['baseline_bin'], True),
-            ('candidate', staging['candidate_bin'], not same_build),
-            ('control-after', staging['baseline_bin'], False),
+            ('control-before', staging['baseline_bin']),
+            ('candidate', staging['candidate_bin']),
+            ('control-after', staging['baseline_bin']),
         ]
         rows = []
-        for label, binary, do_ret in arms:
-            row = measure_arm(label, Path(binary), do_ret)
+        for label, binary in arms:
+            row = measure_arm(label, Path(binary), False)
             rows.append(row)
             with (output / 'ledger.jsonl').open('a') as ledger:
                 ledger.write(json.dumps(row) + '\n')
             write(output / 'progress.json', {'stage': 'screening', 'last': label, 'completed_runs': len(rows)})
 
         before, candidate, after = rows
-        quality = {'baseline': {'status': 'not_measured', 'retrieval': before['retrieval']}}
-        if not same_build:
-            quality['candidate'] = {'status': 'not_measured', 'retrieval': candidate['retrieval']}
+        quality = {}
+        for role, binary in [('baseline', staging['baseline_bin']), *([] if same_build else [('candidate', staging['candidate_bin'])])]:
+            q_row = measure_arm(f'quality-{role}', Path(binary), True)
+            quality[role] = {'status': 'not_measured', 'retrieval': q_row['retrieval']}
         write(output / 'quality.json', quality)
 
         measured = [
@@ -455,7 +457,7 @@ def run(job, output):
             'quality': quality,
             'reason': reason,
             'verdict_details': verdict_details,
-            'attempts': [label for label, _, _ in arms],
+            'attempts': [label for label, _ in arms],
         })
     finally:
         stop_cand()
