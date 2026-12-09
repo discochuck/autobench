@@ -27,9 +27,11 @@ from autobench_stats import (
 from benchmark_workloads import (
     Checkpoints, REPAIR_TASKS, baseline_spread, judge_gguf_screen, percentile, quality_suite_passed,
 )
+from harness.backends import docker_device_flags
 from harness.effective_config import (
     compare_effective_configs, explicit_perf_flags, parse_effective_config, parse_system_info,
 )
+from harness.environment import detect_platform
 
 HARNESS = HERE.parent / 'harness'
 
@@ -285,12 +287,18 @@ def tuning_sweep(experiment, bench, output, config, specs, target_length):
 
 
 def run(job, output):
-    if not os.environ.get('LABFLOW_JOB'):
-        raise RuntimeError('A Labflow reservation is required')
+    if not (os.environ.get('AUTOBENCH_LEASE') or os.environ.get('LABFLOW_JOB')):
+        raise RuntimeError('A GPU lease is required (set AUTOBENCH_LEASE via autobench or run under labflow)')
     bench = importlib.import_module('harness.rocm_gguf')
     profile = job['profile']
     ctx = int(profile.get('context_size', 12288))
-    run_id = hashlib.sha256(os.fsencode(output.resolve())).hexdigest()[:12]
+    run_id = os.environ.get('AUTOBENCH_RUN_ID') or hashlib.sha256(os.fsencode(output.resolve())).hexdigest()[:12]
+    server_port = int(profile.get('server_port', 8082))
+    bench.BASE = f'http://127.0.0.1:{server_port}'
+    platform_kind = detect_platform()
+    backend_name = profile.get('backend', 'rocm')
+    device_flags = docker_device_flags(backend_name, gpu=profile.get('gpu'), platform_kind=platform_kind)
+    memory_limit = profile.get('memory_limit')
     bench.configure(
         root=output,
         model_root=output.parent,
@@ -413,11 +421,13 @@ def run(job, output):
 
         def create(self, name, args, entrypoint, port=False):
             command = ['docker', 'run', '--pull', 'never', '-d', '--name', name,
-                       '--memory', '19g', '--memory-swap', '19g', '--device', '/dev/dxg',
-                       '--label', 'labflow.job=' + os.environ['LABFLOW_JOB'],
-                       '-e', 'HSA_ENABLE_DXG_DETECTION=1',
-                       '-v', '/usr/lib/wsl/lib/libdxcore.so:/usr/lib/libdxcore.so:ro',
+                       *device_flags,
+                       '--label', 'autobench.run=' + run_id,
                        '-v', f'{output}:/models/{output.name}:ro']
+            if memory_limit:
+                command += ['--memory', str(memory_limit), '--memory-swap', str(memory_limit)]
+            if lf_job := os.environ.get('LABFLOW_JOB'):
+                command += ['--label', 'labflow.job=' + lf_job]
             image = images['baseline']
             if port:
                 image = images[args[1]]
@@ -427,7 +437,7 @@ def run(job, output):
                                 '-e', 'LD_LIBRARY_PATH=' + profile.get('runtime_library_path', '/prism:/opt/rocm/lib')]
                 if draft := profile.get('draft_model'):
                     command += ['-v', f'{draft}:/weights/draft.gguf:ro']
-                command += ['-p', '127.0.0.1:8082:8080']
+                command += ['-p', f'127.0.0.1:{server_port}:8080']
                 command += ['-v', f'{models[args[1]]}:/weights/model.gguf:ro']
                 args = [args[0], '/weights/model.gguf', *args[2:]]
             else:
@@ -636,10 +646,14 @@ def run(job, output):
     def interrupt(signum, _frame):
         raise SystemExit(128 + signum)
 
-    restore_server = (
-        bench.command('docker', 'inspect', bench.CONTAINER, '--format', '{{.State.Running}}').strip()
-        == 'true'
-    )
+    # Only pause/restore router if neither Labflow nor LocalLease already owns it.
+    lease_managed = os.environ.get('AUTOBENCH_LEASE') in ('labflow', 'local') or bool(os.environ.get('LABFLOW_JOB'))
+    restore_server = False
+    if (not lease_managed) and bench.CONTAINER:
+        restore_server = (
+            bench.command('docker', 'inspect', bench.CONTAINER, '--format', '{{.State.Running}}').strip()
+            == 'true'
+        )
     previous_sigterm = signal.signal(signal.SIGTERM, interrupt)
     try:
         if restore_server:

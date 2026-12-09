@@ -386,8 +386,8 @@ def measure_arm(exe_path, model_path, tok, template, InklingDialect, *,
 
 
 def run(job, output):
-    if not os.environ.get('LABFLOW_JOB'):
-        raise RuntimeError('Strata comparisons require a Labflow reservation')
+    if not (os.environ.get('AUTOBENCH_LEASE') or os.environ.get('LABFLOW_JOB')):
+        raise RuntimeError('Strata comparisons require a GPU lease (AUTOBENCH_LEASE)')
     staging = json.loads((output / 'strata-staging.json').read_text())
     profile = job['profile']
     ctx = int(profile.get('context_size', 131072))
@@ -399,9 +399,12 @@ def run(job, output):
     same_build = bool(staging['same_release'])
     tok, template, InklingDialect = load_tokenizer(profile)
 
-    running = subprocess.check_output(
-        ['docker', 'inspect', '--format', '{{.State.Running}}', ROUTER], text=True, timeout=30
-    ).strip() == 'true'
+    lease_managed = os.environ.get('AUTOBENCH_LEASE') in ('labflow', 'local') or bool(os.environ.get('LABFLOW_JOB'))
+    running = False
+    if (not lease_managed) and ROUTER:
+        running = subprocess.check_output(
+            ['docker', 'inspect', '--format', '{{.State.Running}}', ROUTER], text=True, timeout=30
+        ).strip() == 'true'
     previous_sigterm = signal.signal(signal.SIGTERM, lambda s, _f: (_ for _ in ()).throw(SystemExit(128 + s)))
     try:
         if running:

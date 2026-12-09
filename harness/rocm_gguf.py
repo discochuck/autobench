@@ -72,8 +72,11 @@ def api(path, body=None, timeout=10):
 
 def power():
     if not Path(POWERCFG).exists():
-        raise RuntimeError('Windows power scheme is unavailable')
-    return command(POWERCFG, '/getactivescheme', timeout=15).strip()
+        return 'unavailable: non-windows'
+    try:
+        return command(POWERCFG, '/getactivescheme', timeout=15).strip()
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return 'unavailable: powercfg failed'
 
 
 class Watch:
@@ -282,14 +285,9 @@ class Experiment:
                     'chat_template_kwargs':{'enable_thinking':False}}, timeout=60)['prompt']
         return api('/tokenize',{'content':prompt,'add_special':False,'parse_special':True}, timeout=60)['tokens']
 
-    def prepare(self):
+    def prepare(self, custom_prompts=None):
         skill = _bench_prompts
-        texts=[
-            'Write a complete Three.js function creating a low-poly stone archway using primitive geometries and MeshStandardMaterial. Return a THREE.Group.',
-            'Write JavaScript createTreasureChest(THREE) returning a THREE.Group with a wooden body, a curved lid, metal straps, and a latch. Use simple geometries.',
-            'Write a Three.js function that creates a stylized wooden barrel with planks and two metal bands. Return a Group with sensible material reuse.',
-            skill.PROMPTS[0], skill.PROMPTS[1], skill.PROMPTS[5],
-        ]
+        texts = list(custom_prompts) if custom_prompts else list(skill.PROMPTS[:6])
         write('prompt-texts.json',texts)
         self.panels=[self.template(p) for p in texts]
         self.prefills={}
@@ -459,7 +457,8 @@ def assess(trial, left, right):
 
 
 def main():
-    if not os.environ.get('LABFLOW_JOB'):raise RuntimeError('Run through labflow')
+    if not (os.environ.get('AUTOBENCH_LEASE') or os.environ.get('LABFLOW_JOB')):
+        raise RuntimeError('Run through autobench or labflow (AUTOBENCH_LEASE required)')
     e=Experiment()
     write('inventory.json',{'model':'glb-3d-coder','image':e.image,'baseline':e.base,
           'context_tokens':CTX,'memory_cap_bytes':e.before['HostConfig']['Memory'],

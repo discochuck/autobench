@@ -10,8 +10,8 @@ HERE = Path(__file__).resolve().parent
 
 
 def run(job, output):
-    if not os.environ.get('LABFLOW_JOB'):
-        raise RuntimeError('Maya comparisons require a Labflow reservation')
+    if not (os.environ.get('AUTOBENCH_LEASE') or os.environ.get('LABFLOW_JOB')):
+        raise RuntimeError('Maya comparisons require a GPU lease (AUTOBENCH_LEASE)')
     router = os.environ.get('AUTOBENCH_ROUTER_CONTAINER', '')
     running = subprocess.check_output(
         ['docker', 'inspect', '--format', '{{.State.Running}}', router], text=True, timeout=30)

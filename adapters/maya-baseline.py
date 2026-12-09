@@ -10,8 +10,8 @@ import time
 from serve.frontend import ChatTemplate
 from strata_tokenizer import Tokenizer
 
-if not os.environ.get('LABFLOW_JOB'):
-    raise RuntimeError('Labflow reservation required')
+if not (os.environ.get('AUTOBENCH_LEASE') or os.environ.get('LABFLOW_JOB')):
+    raise RuntimeError('GPU lease required (AUTOBENCH_LEASE)')
 
 job_path, output = map(Path, sys.argv[1:])
 job = json.loads(job_path.read_text())

@@ -71,8 +71,8 @@ def transcribe(path, fixture, repeats=3, *, threads=4):
 
 
 def run(job, output):
-    if not os.environ.get('LABFLOW_JOB'):
-        raise RuntimeError('Labflow reservation is required')
+    if not (os.environ.get('AUTOBENCH_LEASE') or os.environ.get('LABFLOW_JOB')):
+        raise RuntimeError('GPU lease required (AUTOBENCH_LEASE)')
     os.environ['HF_HUB_OFFLINE'] = '1'
     os.environ['TORCH_FORCE_WEIGHTS_ONLY_LOAD'] = '1'
     paths = json.loads((output / 'snapshots.json').read_text())

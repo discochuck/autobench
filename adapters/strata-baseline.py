@@ -14,8 +14,8 @@ profile = json.loads(job_file.read_text())['profile']
 fixture = Path(profile['fixture'])
 output = output.resolve()
 suite = output / 'strata'
-if not os.environ.get('LABFLOW_JOB'):
-    raise RuntimeError('Labflow reservation required')
+if not (os.environ.get('AUTOBENCH_LEASE') or os.environ.get('LABFLOW_JOB')):
+    raise RuntimeError('GPU lease required (AUTOBENCH_LEASE)')
 
 for filename, expected in profile['checksums'].items():
     with Path(filename).open('rb') as artifact:

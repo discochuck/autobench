@@ -233,8 +233,8 @@ def build_exact_prompt(base, target_tokens, *, seed, code=None):
 
 
 def run(job, output):
-    if not os.environ.get('LABFLOW_JOB'):
-        raise RuntimeError('RustingStrata comparisons require a Labflow reservation')
+    if not (os.environ.get('AUTOBENCH_LEASE') or os.environ.get('LABFLOW_JOB')):
+        raise RuntimeError('RustingStrata comparisons require a GPU lease (AUTOBENCH_LEASE)')
     staging = json.loads((output / 'rustingstrata-staging.json').read_text())
     profile = job['profile']
     image = profile['image']
@@ -255,9 +255,12 @@ def run(job, output):
     shutil.copyfile(HERE.parent / 'harness' / 'memprobe.py', output / 'memprobe.py')
     rocm_gguf.configure(root=output, model_root=output.parent, ctx=ctx, aux=sensor_name, candidate=cand_name)
 
-    restore_router = subprocess.check_output(
-        ['docker', 'inspect', '--format', '{{.State.Running}}', ROUTER], text=True, timeout=30
-    ).strip() == 'true'
+    lease_managed = os.environ.get('AUTOBENCH_LEASE') in ('labflow', 'local') or bool(os.environ.get('LABFLOW_JOB'))
+    restore_router = False
+    if (not lease_managed) and ROUTER:
+        restore_router = subprocess.check_output(
+            ['docker', 'inspect', '--format', '{{.State.Running}}', ROUTER], text=True, timeout=30
+        ).strip() == 'true'
     previous_sigterm = signal.signal(signal.SIGTERM, lambda s, _f: (_ for _ in ()).throw(SystemExit(128 + s)))
 
     probe_proc = None
