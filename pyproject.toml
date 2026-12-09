@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autobench"
-version = "0.1.0"
-description = "Automated upstream release watcher, pinned GGUF/engine benchmark queue, and offline infographic generator."
+version = "0.2.0"
+description = "Automated upstream release watcher, matched A/B LLM benchmark runner, and verdict renderer (stdlib only)."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
@@ -15,4 +15,10 @@ dependencies = []
 autobench = "autobench:main"
 
 [tool.setuptools]
-py-modules = ["autobench", "benchmark_card"]
+py-modules = ["autobench", "autobench_stats", "benchmark_card"]
+packages = ["harness", "adapters", "suites"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+adapters = ["*.py", "*.sh"]
+suites = ["*.toml", "*.txt"]

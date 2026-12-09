@@ -99,15 +99,30 @@ def _cached_file_sha256(state, path):
     return digest_hex
 
 
+def _default_paths():
+    """Use repo-relative config/state inside a git checkout, XDG paths when installed."""
+    here = Path(__file__).resolve().parent
+    if (here / '.git').exists() or (here / 'sources.toml').is_file():
+        return here / 'sources.toml', here / '.autobench'
+    cfg_root = Path(os.environ.get('XDG_CONFIG_HOME', str(Path.home() / '.config'))).expanduser()
+    state_root = Path(os.environ.get('XDG_STATE_HOME', str(Path.home() / '.local/state'))).expanduser()
+    return cfg_root / 'autobench' / 'sources.toml', state_root / 'autobench'
+
+
 def _resolve_argv(argv, base_dir):
+    pkg_dir = Path(__file__).resolve().parent
     resolved = []
     for token in argv:
         if (isinstance(token, str) and '/' in token
                 and not token.startswith('/') and not token.startswith('~')):
-            candidate = (base_dir / token).resolve()
-            if candidate.exists():
-                resolved.append(str(candidate))
-                continue
+            for root in (base_dir, pkg_dir):
+                candidate = (root / token).resolve()
+                if candidate.exists():
+                    resolved.append(str(candidate))
+                    break
+            else:
+                resolved.append(token)
+            continue
         resolved.append(token)
     return resolved
 
@@ -1830,9 +1845,10 @@ def cmd_calibrate(db, config, args):
 
 
 def main():
+    default_cfg, default_state = _default_paths()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--config', type=Path, default=Path(__file__).with_name('sources.toml'))
-    parser.add_argument('--state', type=Path, default=Path(__file__).with_name('.autobench'))
+    parser.add_argument('--config', type=Path, default=default_cfg)
+    parser.add_argument('--state', type=Path, default=default_state)
     sub = parser.add_subparsers(dest='action', required=True)
     sub.add_parser('inventory', help='Scan local repos and HF cache into inventory.json')
     sub.add_parser('poll', help='Poll configured upstreams for new releases')
