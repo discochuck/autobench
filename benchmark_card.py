@@ -229,11 +229,17 @@ def save_card(directory, card):
         temp = Path(tmp)
         metrics = temp / 'benchmark-metrics.json'
         metrics.write_text(json.dumps(card, indent=2, ensure_ascii=False, allow_nan=False) + '\n')
-        png = temp / 'benchmark.png'
-        execute(['rsvg-convert', '--format=png', '--output', str(png)], input=svg.encode(),
-                timeout=60, check=True)
+        svg_path = temp / 'benchmark.svg'
+        svg_path.write_text(svg)
         os.replace(metrics, directory / metrics.name)
-        os.replace(png, directory / png.name)
+        os.replace(svg_path, directory / svg_path.name)
+        png = temp / 'benchmark.png'
+        try:
+            execute(['rsvg-convert', '--format=png', '--output', str(png)], input=svg.encode(),
+                    timeout=60, check=True)
+            os.replace(png, directory / png.name)
+        except FileNotFoundError:
+            pass
 
 
 if __name__ == '__main__':

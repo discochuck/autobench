@@ -26,6 +26,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from autobench_stats import ALL_VALID_VERDICTS, NoiseRegistry, evaluate_samples
 from benchmark_card import save_card, worker_metrics
 from harness.environment import collect_environment as _collect_environment
+from harness.history import ProfileHistory
 from harness.lease import (
     LocalLease,
     build_labflow_command,
@@ -33,6 +34,7 @@ from harness.lease import (
     query_labflow_recovery,
     recover_local,
 )
+from harness.reporting import HonestyViolationError, write_verdict_bundle
 
 AUTOBENCH_VERSION = '0.2.0'
 SCHEMA_VERSION = 2
@@ -1049,11 +1051,40 @@ def run_job(db, state, gpu=None, *, pause_server=False):
             receipt = run / 'benchmark-metrics.json'
             metrics = json.loads(receipt.read_text()) if receipt.exists() else worker_metrics(run, summary)
             save_card(run, metrics)
-            lines.extend(['', '[Benchmark infographic](benchmark.png) · [Chart data](benchmark-metrics.json)'])
+            lines.extend(['', '[Benchmark infographic](benchmark.png) · [SVG](benchmark.svg) · [Chart data](benchmark-metrics.json)'])
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             # The inference verdict and raw receipts survive a reporting failure.
             lines.extend(['', f'Infographic generation failed: {error}'])
             print(f'Infographic generation failed for {run}: {error}')
+        try:
+            recipe = build_canonical_recipe(job_id, summary, run_dir=run)
+            write_verdict_bundle(run, recipe, samples=(summary.get('result') or {}).get('samples'))
+            lines.extend(['', '[Release verdict](VERDICT.md) · [Forest plot](verdict.svg) · [HTML report](report.html) · [Recipe](recipe.json)'])
+            summary_rows = recipe.get('summary') or []
+            if summary_rows and summary['status'] not in ('failed', 'deferred', 'invalid', 'blocked'):
+                safe_src = re.sub(r'[^a-zA-Z0-9._-]+', '_', str(job.get('source', 'unknown')))
+                hist = ProfileHistory(state / 'history' / f'{safe_src}.json')
+                ratios = {
+                    f"{r['metric']}@{r['length']}" if r.get('length') else r['metric']: r['ratio']
+                    for r in summary_rows if isinstance(r.get('ratio'), (int, float))
+                }
+                cis = {
+                    f"{r['metric']}@{r['length']}" if r.get('length') else r['metric']: (r['ci_low'], r['ci_high'])
+                    for r in summary_rows
+                    if isinstance(r.get('ci_low'), (int, float)) and isinstance(r.get('ci_high'), (int, float))
+                }
+                if ratios:
+                    hist.record_release(
+                        revision=job['release']['revision'],
+                        label=job['release']['label'],
+                        anchor_revision=job['profile']['baseline']['revision'],
+                        metrics_ratio_vs_anchor=ratios,
+                        metrics_ci_vs_anchor=cis,
+                        verdict=summary['status'],
+                    )
+                    hist.save()
+        except (OSError, ValueError, KeyError, TypeError, HonestyViolationError) as error:
+            lines.extend(['', f'Verdict bundle skipped: {error}'])
         (run / 'REPORT.md').write_text('\n'.join(lines) + '\n')
         with db:
             db.execute('UPDATE jobs SET state=?, updated=? WHERE id=?',
@@ -1573,15 +1604,37 @@ def cmd_export_recipe(db, state, args):
     print(json.dumps(recipe, indent=2))
 
 
+def _extract_numeric_metrics(summary):
+    """Read numeric metric values directly from canonical summary[] first, falling back to legacy metrics."""
+    out = {}
+    res = summary.get('result') or {}
+    for row in res.get('summary') or []:
+        key = f"{row['metric']}@{row['length']}" if row.get('length') else str(row.get('metric', ''))
+        cand = (row.get('candidate') or {}).get('median')
+        if isinstance(cand, (int, float)):
+            out[key] = float(cand)
+    for key, vals in (res.get('metrics') or {}).items():
+        if key in out or not isinstance(vals, dict):
+            continue
+        raw = vals.get('matched', vals.get('tuned'))
+        if isinstance(raw, (int, float)):
+            out[key] = float(raw)
+        else:
+            num = _metric_number(raw)
+            if num is not None:
+                out[key] = num
+    return out
+
+
 def cmd_compare(db, state, args):
     id_a, id_b = resolve_job_ids(db, [args.job_a, args.job_b])
     _, sum_a = latest_run_summary(state, id_a)
     _, sum_b = latest_run_summary(state, id_b)
     if not sum_a or not sum_b:
         raise SystemExit('Both jobs must have a completed summary.json to compare.')
-    metrics_a = (sum_a.get('result') or {}).get('metrics') or {}
-    metrics_b = (sum_b.get('result') or {}).get('metrics') or {}
-    keys = sorted(set(metrics_a) | set(metrics_b))
+    nums_a = _extract_numeric_metrics(sum_a)
+    nums_b = _extract_numeric_metrics(sum_b)
+    keys = sorted(set(nums_a) | set(nums_b))
     print(f'A: {id_a[:8]} ({sum_a.get("status")})  vs  B: {id_b[:8]} ({sum_b.get("status")})')
     if not keys:
         print('No comparable metrics recorded.')
@@ -1589,11 +1642,11 @@ def cmd_compare(db, state, args):
     print(f"\n{'METRIC':32s}  {'JOB A':>14s}  {'JOB B':>14s}  {'DELTA':>10s}")
     print('-' * 76)
     for key in keys:
-        va = (metrics_a.get(key) or {}).get('matched', (metrics_a.get(key) or {}).get('tuned', '—'))
-        vb = (metrics_b.get(key) or {}).get('matched', (metrics_b.get(key) or {}).get('tuned', '—'))
-        na, nb = _metric_number(va), _metric_number(vb)
+        na, nb = nums_a.get(key), nums_b.get(key)
+        va = f'{na:.3f}' if na is not None else '—'
+        vb = f'{nb:.3f}' if nb is not None else '—'
         delta = f'{((nb - na) / na) * 100:+.1f}%' if (na and nb is not None) else '—'
-        print(f'{key[:32]:32s}  {str(va)[:14]:>14s}  {str(vb)[:14]:>14s}  {delta:>10s}')
+        print(f'{key[:32]:32s}  {va:>14s}  {vb:>14s}  {delta:>10s}')
 
 
 def cmd_logs(db, state, args):
