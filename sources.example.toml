@@ -71,6 +71,8 @@ command = ["python3", "adapters/maya-screen.py"]
 [[profiles]]
 template = "llama_engine"
 watch = "github.com/ggml-org/llama.cpp"
+# Default track = "release" matches semver tags (v1.x.y) and skips bNNNN build tags.
+# Set track = "builds" (or tag_pattern = 'b\d+') to follow every bNNNN build tag instead.
 track = "release"
 baseline = { revision = "b1b770d90d94cad9e9ea5b993bdbc383a522fb28" }
 workload = "llama.cpp engine A/B screen"

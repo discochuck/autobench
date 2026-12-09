@@ -314,13 +314,19 @@ def candidates(source, known=None):
             )
             refs = {name: revision for revision, name in map(str.split, lines.splitlines())}
             pattern = source.get('tag_pattern', r'v?\d+\.\d+\.\d+')
+            matched = False
             for name, revision in refs.items():
                 if re.fullmatch('refs/tags/' + pattern, name):
                     tag = name.removeprefix('refs/tags/')
                     commit = refs.get(name + '^{}', revision)
+                    matched = True
                     yield {'revision': commit, 'label': tag,
                            'url': f'https://github.com/{repo}/releases/tag/{tag}'}
                     break
+            if refs and not matched:
+                raise ValueError(
+                    f'No tags in {repo} matched tag_pattern {pattern!r} ({len(refs)} refs checked)'
+                )
             return
         releases = api(f'{GH}/repos/{repo}/releases?per_page=5')
         if source.get('channel') == 'tags' or not releases:
@@ -390,7 +396,7 @@ def open_db(path):
 
 
 def _semver_matches_track(label, track):
-    if not track or track in {'release', 'commits'}:
+    if not track or track in {'release', 'commits', 'builds'}:
         return True
     match = re.search(r'(?:^|[^0-9])v?(\d+)\.(\d+)(?:\.(\d+))?', str(label or ''))
     if not match:
@@ -478,6 +484,9 @@ def poll(db, config, inventory):
         if profile.get('track') == 'commits' and host == 'github.com':
             sources[key]['channel'] = 'git_branch'
             sources[key].setdefault('branch', 'main')
+        if profile.get('track') == 'builds' and host == 'github.com':
+            sources[key]['channel'] = 'stable_git_tag'
+            sources[key].setdefault('tag_pattern', r'b\d+')
         if pattern := profile.get('tag_pattern'):
             sources[key]['tag_pattern'] = pattern
         if files := profile.get('artifact_files'):

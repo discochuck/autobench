@@ -66,6 +66,17 @@ class QueueTests(unittest.TestCase):
             release, = autobench.candidates(source)
         self.assertEqual(release['label'], 'v1.2.0')
         self.assertEqual(release['revision'], 'b' * 40)
+        # Non-empty tag list with zero matches raises a poll error naming the pattern
+        only_builds = 'd' * 40 + '\trefs/tags/b7312\n'
+        with patch('autobench.subprocess.check_output', return_value=only_builds):
+            with self.assertRaisesRegex(ValueError, r'matched tag_pattern'):
+                list(autobench.candidates(source))
+        # Opt-in builds pattern matches bNNNN tags
+        build_source = {**source, 'tag_pattern': r'b\d+'}
+        with patch('autobench.subprocess.check_output', return_value=only_builds):
+            rel_b, = autobench.candidates(build_source)
+        self.assertEqual(rel_b['label'], 'b7312')
+        self.assertTrue(autobench._semver_matches_track('b7312', 'builds'))
 
     def test_worker_defers_during_recovery_and_resumes_after(self):
         autobench.observe(self.db, self.key, [self.release('b', '123')], self.config)
