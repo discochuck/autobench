@@ -25,7 +25,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from autobench_stats import ALL_VALID_VERDICTS, NoiseRegistry, evaluate_samples
 from benchmark_card import save_card, worker_metrics
-from harness.environment import collect_environment as _collect_environment
+from harness.environment import collect_environment as _collect_environment, detect_platform
 from harness.history import ProfileHistory
 from harness.lease import (
     LocalLease,
@@ -1114,6 +1114,11 @@ def run_job(db, state, gpu=None, *, pause_server=False):
                 subprocess.run([sys.executable, str(wiki_builder)], check=False, timeout=120)
             except (OSError, subprocess.SubprocessError):
                 pass
+        if summary['status'] in ('slower', 'regressed') and profile.get('auto_bisect', True):
+            try:
+                plan_bisect_step(db, job, summary['status'])
+            except Exception:
+                pass
         _notify_run_complete(state, job_id, job, summary, run)
 
 
@@ -1818,6 +1823,179 @@ def cmd_enqueue(db, config, args):
     print(f'queued {job_id[:8]}  {key}  {release.get("label")} ({release.get("revision")[:12]})')
 
 
+def plan_bisect_step(db, job, status, *, max_steps=None, commit_lister=None):
+    """Queue midpoint bisect candidate between last-good and first-bad (skipped releases first, then commits)."""
+    profile = job.get('profile') or {}
+    source = job.get('source')
+    command = profile.get('command')
+    bisect_meta = profile.get('bisect') or {}
+    step = int(bisect_meta.get('step', 0))
+    cap = int(max_steps if max_steps is not None else profile.get('bisect_max_steps', 8))
+    if step >= cap:
+        return None
+
+    bad_rev = (job.get('release') or {}).get('revision')
+    good_rev = bisect_meta.get('good') or (profile.get('baseline') or {}).get('revision')
+
+    # Gather skipped releases for this source/command in chronological order
+    skipped = []
+    for jid, payload, jstate, updated in db.execute(
+        "SELECT id, payload, state, updated FROM jobs WHERE state = 'skipped' ORDER BY updated ASC"
+    ).fetchall():
+        row_job = json.loads(payload)
+        if row_job.get('source') == source and (row_job.get('profile') or {}).get('command') == command:
+            rev = (row_job.get('release') or {}).get('revision')
+            if rev and rev not in (good_rev, bad_rev):
+                skipped.append((jid, row_job))
+
+    if skipped:
+        mid_id, mid_job = skipped[len(skipped) // 2]
+        mid_profile = dict(mid_job['profile'])
+        mid_profile['bisect'] = {'good': good_rev, 'bad': bad_rev, 'step': step + 1, 'max_steps': cap, 'via': 'skipped_release'}
+        mid_job['profile'] = mid_profile
+        with db:
+            db.execute("UPDATE jobs SET payload=?, state='queued', updated=? WHERE id=?",
+                       (json.dumps(mid_job), time.time(), mid_id))
+        return mid_id
+
+    # Fallback: bisect commits between good_rev and bad_rev when commit_lister is provided
+    if commit_lister and good_rev and bad_rev:
+        commits = [c for c in commit_lister(source, good_rev, bad_rev) if SHA.fullmatch(c) and c not in (good_rev, bad_rev)]
+        if commits:
+            mid_rev = commits[len(commits) // 2]
+            rel = {'revision': mid_rev, 'label': f'bisect-{mid_rev[:10]}'}
+            new_profile = dict(profile)
+            new_profile['bisect'] = {'good': good_rev, 'bad': bad_rev, 'step': step + 1, 'max_steps': cap, 'via': 'commit'}
+            new_job = {'source': source, 'release': rel, 'profile': new_profile}
+            ident = digest([mid_rev, rel['label']])
+            new_id = digest([source, ident, new_profile])
+            with db:
+                db.execute('INSERT OR IGNORE INTO jobs VALUES (?, ?, ?, ?)',
+                           (new_id, json.dumps(new_job), 'queued', time.time()))
+            return new_id
+    return None
+
+
+def cmd_ab(args, *, state=None, runner=None, lease_factory=None):
+    """Standalone A/B comparison: `autobench ab <old-ref> <new-ref> --model PATH.gguf`."""
+    model_path = Path(args.model).expanduser().resolve(strict=True)
+    if not model_path.is_file():
+        raise SystemExit(f'Model file not found: {model_path}')
+
+    out_dir = Path(args.output).expanduser().resolve() if args.output else (
+        (Path(state) if state else _default_paths()[1]) / 'ab' / f'{args.old_ref[:10]}-vs-{args.new_ref[:10]}-{time.time_ns()}'
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    state_dir = Path(state) if state else out_dir.parent
+    model_sha = _cached_file_sha256(state_dir, model_path)
+
+    platform_kind = detect_platform()
+    if args.backend == 'auto':
+        backend = 'cuda' if platform_kind == 'linux-nvidia' else ('rocm' if platform_kind in ('wsl', 'linux-amd') else 'vulkan')
+    else:
+        backend = args.backend
+
+    suite_def = load_suite(args.suite)
+    pkg_dir = Path(__file__).resolve().parent
+    adapter_cmd = list(args.adapter) if args.adapter else [sys.executable, str(pkg_dir / 'adapters' / 'gguf-model.py'), 'run']
+
+    profile = {
+        'source': args.repo,
+        'watch': args.repo,
+        'backend': backend,
+        'use_labflow': bool(args.use_labflow),
+        'pause_server': bool(args.pause_server),
+        'fixture': str(model_path),
+        'context_size': int(args.context_size or suite_def.get('context_size', 131072)),
+        'prefill_lengths': suite_def.get('prefill_lengths', [4096, 32768]),
+        'context_decode_tokens': int(suite_def.get('context_decode_tokens', 128)),
+        'suites': [args.suite],
+        'command': adapter_cmd,
+        'baseline': {'revision': args.old_ref, 'model_sha256': model_sha},
+        'workload': f'Standalone A/B ({args.suite})',
+    }
+    job = {
+        'source': args.repo,
+        'release': {'label': args.new_ref[:12], 'revision': args.new_ref},
+        'profile': profile,
+        'model_path': str(model_path),
+    }
+    write(out_dir / 'job.json', job)
+    summary = {
+        'schema_version': SCHEMA_VERSION,
+        'job': job,
+        'host': platform.uname()._asdict(),
+        'environment': _collect_environment(),
+        'status': 'failed',
+        'lease': {'kind': 'labflow' if args.use_labflow else 'local'},
+    }
+    started = time.monotonic()
+    env = {k: v for k, v in os.environ.items() if k not in {'GH_TOKEN', 'HF_TOKEN', 'GITHUB_TOKEN'}}
+    env['AUTOBENCH_LEASE'] = 'labflow' if args.use_labflow else 'local'
+    env['AUTOBENCH_RUN_ID'] = f'ab-{out_dir.name}'
+
+    run_fn = runner or _run_managed
+    make_lease = lease_factory or _make_local_lease
+    argv = [*adapter_cmd, str(out_dir / 'job.json'), str(out_dir)]
+
+    with (out_dir / 'worker.log').open('w') as log:
+        if args.use_labflow:
+            cmd, lease_json = build_labflow_command(
+                run_dir=out_dir, gpu=_gpu_key(args.gpu), adapter_argv=argv, timeout_s=args.timeout
+            )
+            run_fn(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, timeout=(args.timeout + 90) if args.timeout else None)
+            if lease_json.is_file():
+                summary['lease']['labflow'] = json.loads(lease_json.read_text())
+        else:
+            with make_lease(state_dir, _gpu_key(args.gpu), pause_server=bool(args.pause_server)) as lease:
+                summary['lease']['daily_driver'] = lease.daily_driver
+                run_fn(argv, stdout=log, stderr=subprocess.STDOUT, env=env, timeout=args.timeout)
+
+    result = json.loads((out_dir / 'result.json').read_text())
+    registry = NoiseRegistry(state_dir / 'noise-registry.json')
+    env_info = summary['environment']
+    fp_details = {
+        'platform_kind': env_info.get('platform_kind'),
+        'os_build': env_info.get('os_build'),
+        'driver_version': (env_info.get('gpu') or {}).get('driver_version'),
+        'gpu_name': (env_info.get('gpu') or {}).get('name'),
+        'kernel': env_info.get('kernel'),
+    }
+    host_fp = NoiseRegistry.fingerprint_hash(fp_details)
+    if result.get('samples') and not result.get('summary'):
+        ev = evaluate_samples(
+            result['samples'],
+            noise_registry=registry,
+            host_fp=host_fp,
+            engine=args.repo,
+            model_sha=model_sha,
+            current_fingerprint=fp_details,
+            same_build=(args.old_ref == args.new_ref),
+            effective_match=(result.get('config') or {}).get('effective_match', True),
+            contention_invalid=bool((result.get('contention') or {}).get('invalid')),
+        )
+        result['summary'] = ev['summary']
+        result['verdict_block'] = ev['verdict']
+        result.setdefault('verdict', ev['verdict']['overall'])
+    if result.get('verdict') not in ALL_VALID_VERDICTS:
+        raise ValueError('Invalid benchmark verdict')
+    summary.update(status=result['verdict'], result=result, elapsed_seconds=round(time.monotonic() - started, 2))
+    write(out_dir / 'summary.json', summary)
+
+    job_id = digest([args.repo, args.old_ref, args.new_ref, model_sha])
+    recipe = build_canonical_recipe(job_id, summary, run_dir=out_dir)
+    if result.get('verdict_block'):
+        recipe['verdict'] = result['verdict_block']
+    bundle = write_verdict_bundle(out_dir, recipe, samples=result.get('samples'))
+    try:
+        save_card(out_dir, worker_metrics(out_dir, summary))
+    except Exception:
+        pass
+    md_text = bundle['markdown'].read_text()
+    print(md_text)
+    return out_dir, recipe
+
+
 def cmd_calibrate(db, config, args):
     """Queue an A/A baseline calibration job to populate/refresh noise-registry.json."""
     runnable = [p for p in config.get('profiles', []) if p.get('command')]
@@ -1902,6 +2080,21 @@ def main():
     p_enqueue.add_argument('--revision', help='Explicit 40-char commit SHA (defaults to latest observed)')
     p_enqueue.add_argument('--label', help='Optional label when supplying a baseline or unobserved revision')
 
+    p_ab = sub.add_parser('ab', help='Run a standalone A/B screen between two refs on a local GGUF')
+    p_ab.add_argument('old_ref', help='Baseline commit SHA or ref')
+    p_ab.add_argument('new_ref', help='Candidate commit SHA or ref')
+    p_ab.add_argument('--model', required=True, help='Path to local GGUF model')
+    p_ab.add_argument('--suite', default='speed-128k', help='Suite name or path (default: speed-128k)')
+    p_ab.add_argument('--repo', default='github.com/ggml-org/llama.cpp', help='Engine repository identifier')
+    p_ab.add_argument('--backend', default='auto', choices=['auto', 'rocm', 'cuda', 'vulkan', 'metal'])
+    p_ab.add_argument('--context-size', type=int, default=None)
+    p_ab.add_argument('--gpu', default=None)
+    p_ab.add_argument('--output', default=None, help='Output directory for artifacts')
+    p_ab.add_argument('--timeout', type=float, default=14400)
+    p_ab.add_argument('--pause-server', action='store_true')
+    p_ab.add_argument('--use-labflow', action='store_true')
+    p_ab.add_argument('--adapter', nargs='+', default=None, help='Override adapter command')
+
     p_cal = sub.add_parser('calibrate', help='Queue an A/A calibration run to populate the noise registry')
     p_cal.add_argument('profile', help='Substring matching a runnable profile')
     p_cal.add_argument('--blocks', type=int, default=2, help='Number of ABBA blocks (default: 2)')
@@ -1924,6 +2117,13 @@ def main():
     p_gc.add_argument('--dry-run', action='store_true', help='Report what would be removed without deleting')
 
     args = parser.parse_args()
+    if args.action == 'ab':
+        cmd_ab(args, state=args.state.expanduser().resolve())
+        return
+    if args.action == 'recover':
+        res = recover_local(args.state.expanduser().resolve())
+        print(res['message'])
+        return
     config = load_config(args.config)
     if args.action == 'validate':
         issues = validate_config(config)
