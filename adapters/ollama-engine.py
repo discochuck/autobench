@@ -84,7 +84,12 @@ def _measure_arm(image: str, fixture: Path, ctx: int, prefill_lengths: list[int]
         startup_s = time.monotonic() - t0
 
         modelfile = f'FROM /weights/{fixture.name}\nPARAMETER num_ctx {ctx}\n'
-        _http_json('/api/create', {'name': 'bench-model', 'modelfile': modelfile, 'stream': False}, timeout=120)
+        subprocess.run(
+            ['docker', 'exec', '-i', cname, 'sh', '-c', 'cat > /tmp/Modelfile && ollama create bench-model -f /tmp/Modelfile'],
+            input=modelfile.encode('utf-8'),
+            check=True,
+            timeout=180,
+        )
 
         mem_start = len(watch.samples)
         _http_json('/api/generate', {
