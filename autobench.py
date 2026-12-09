@@ -24,6 +24,10 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from benchmark_card import save_card, worker_metrics
+from harness.environment import collect_environment as _collect_environment
+
+AUTOBENCH_VERSION = '0.2.0'
+SCHEMA_VERSION = 2
 
 URL = re.compile(r'(?:https?://|git@)(github\.com|huggingface\.co)[:/]([\w.-]+)/([\w.-]+)')
 SHA = re.compile(r'[a-f0-9]{40}')
@@ -854,7 +858,13 @@ def run_job(db, state, gpu=None):
         with db:
             db.execute("UPDATE jobs SET state='running', updated=? WHERE id=?", (time.time(), job_id))
         write(run / 'job.json', job)
-        summary = {'job': job, 'host': platform.uname()._asdict(), 'status': 'failed'}
+        summary = {
+            'schema_version': SCHEMA_VERSION,
+            'job': job,
+            'host': platform.uname()._asdict(),
+            'environment': _collect_environment(),
+            'status': 'failed',
+        }
         started = time.monotonic()
         try:
             profile = job['profile']
@@ -1055,7 +1065,8 @@ def cleanup_run_scratch(run_dir, *, dry_run=False):
         return 0
     reclaimed = 0
     targets = []
-    for name in ('llama-source', 'baseline-runtime', 'candidate-runtime'):
+    for name in ('llama-source', 'llama-source-baseline', 'llama-source-candidate',
+                 'baseline-runtime', 'candidate-runtime'):
         p = run_dir / name
         if p.exists() or p.is_symlink():
             targets.append(p)
@@ -1303,29 +1314,174 @@ def _metric_number(value):
     return None
 
 
-def cmd_export_recipe(db, state, args):
-    job_id, = resolve_job_ids(db, [args.job])
-    _, summary = latest_run_summary(state, job_id)
-    if not summary:
-        raise SystemExit(f'No completed summary.json found for {job_id[:8]}')
+def build_canonical_recipe(job_id, summary, run_dir=None):
+    """Build a Part-5 canonical result/recipe dict (additive over v1 keys)."""
     job = summary.get('job', {})
     profile = job.get('profile', {})
+    release = job.get('release', {})
+    baseline = profile.get('baseline') or {}
     result = summary.get('result') or {}
-    recipe = {
-        'schema': 'autobench.recipe.v1',
+    run_path = Path(run_dir) if run_dir else None
+
+    build_prov = {}
+    env_file_data = {}
+    if run_path:
+        bp = run_path / 'build-provenance.json'
+        if bp.is_file():
+            try:
+                build_prov = json.loads(bp.read_text())
+            except (OSError, ValueError):
+                build_prov = {}
+        ef = run_path / 'environment.json'
+        if ef.is_file():
+            try:
+                env_file_data = json.loads(ef.read_text())
+            except (OSError, ValueError):
+                env_file_data = {}
+
+    arms_prov = build_prov.get('arms') or {}
+    b_arm = arms_prov.get('baseline') or {}
+    c_arm = arms_prov.get('candidate') or {}
+    model_sha = baseline.get('model_sha256') or baseline.get('sha256')
+    model_file = profile.get('fixture') or profile.get('model_file')
+
+    subject = {
+        'baseline': {
+            'engine': {
+                'name': (job.get('source') or '').split('/')[-1],
+                'repo': job.get('source'),
+                'commit_sha': baseline.get('revision'),
+                'tag': baseline.get('label'),
+                'binary_sha256': b_arm.get('binary_sha256') or baseline.get('server_sha256'),
+                'image_digest': b_arm.get('image_digest'),
+                'image_id': b_arm.get('image_id') or baseline.get('image'),
+                'build': {
+                    'recipe_sha256': b_arm.get('recipe_sha256'),
+                    'cmake_cache_sha256': b_arm.get('cmake_cache_sha256'),
+                    'toolchain_digest': b_arm.get('toolchain_digest') or profile.get('builder_image'),
+                    'cmake_flags': b_arm.get('cmake_flags') or [],
+                    'gpu_targets': b_arm.get('gpu_targets') or profile.get('gpu_targets'),
+                    'runtime_version': b_arm.get('runtime_version'),
+                },
+            },
+            'model': {
+                'repo': job.get('source') if str(job.get('source', '')).startswith('huggingface.co/') else None,
+                'revision': baseline.get('model_revision') or baseline.get('revision'),
+                'file': model_file,
+                'sha256': model_sha,
+            },
+        },
+        'candidate': {
+            'engine': {
+                'name': (job.get('source') or '').split('/')[-1],
+                'repo': job.get('source'),
+                'commit_sha': release.get('revision'),
+                'tag': release.get('label'),
+                'binary_sha256': c_arm.get('binary_sha256'),
+                'image_digest': c_arm.get('image_digest'),
+                'image_id': c_arm.get('image_id'),
+                'build': {
+                    'recipe_sha256': c_arm.get('recipe_sha256'),
+                    'cmake_cache_sha256': c_arm.get('cmake_cache_sha256'),
+                    'toolchain_digest': c_arm.get('toolchain_digest') or profile.get('builder_image'),
+                    'cmake_flags': c_arm.get('cmake_flags') or [],
+                    'gpu_targets': c_arm.get('gpu_targets') or profile.get('gpu_targets'),
+                    'runtime_version': c_arm.get('runtime_version'),
+                },
+            },
+            'model': {
+                'repo': job.get('source') if str(job.get('source', '')).startswith('huggingface.co/') else None,
+                'revision': release.get('revision'),
+                'file': job.get('model_path') or model_file,
+                'sha256': model_sha,
+            },
+        },
+        'recipe_matched': build_prov.get('recipe_matched'),
+    }
+
+    res_cfg = result.get('config') or {}
+    config_block = {
+        'requested_args': res_cfg.get('requested_args') or profile.get('engine_flags') or profile.get('default_engine_flags') or [],
+        'effective': res_cfg.get('effective') or {},
+        'baseline_effective': res_cfg.get('baseline_effective') or {},
+        'effective_match': res_cfg.get('effective_match'),
+        'diffs': res_cfg.get('diffs') or [],
+        'sampling': res_cfg.get('sampling') or {
+            'temperature': 0,
+            'seed': 42,
+            'ignore_eos': True,
+            'n_predict': env_file_data.get('decode_tokens') or profile.get('decode_tokens', 192),
+        },
+    }
+
+    workload_block = {
+        'suite': (profile.get('suites') or [None])[0],
+        'suites': profile.get('suites') or [],
+        'lengths': list(env_file_data.get('prefill_lengths') or profile.get('prefill_lengths') or []),
+        'context_size': profile.get('context_size'),
+        'decode_tokens': env_file_data.get('decode_tokens') or profile.get('decode_tokens', 192),
+        'context_decode_tokens': profile.get('context_decode_tokens', 128),
+        'cache_prompt': False,
+    }
+
+    design_block = result.get('design') or {
+        'blocks': profile.get('blocks', 2),
+        'order': result.get('order') or ['baseline', 'candidate', 'baseline'],
+        'randomization_seed': profile.get('randomization_seed'),
+        'soak_s': profile.get('soak_s', 0),
+        'escalated': bool(result.get('escalated', False)),
+    }
+
+    env_block = summary.get('environment') or {
+        'platform_kind': 'unavailable: legacy run',
+        'os': (summary.get('host') or {}).get('system'),
+        'kernel': (summary.get('host') or {}).get('release'),
+    }
+
+    return {
+        # Legacy v1 keys (preserved for backwards compatibility)
+        'schema': 'autobench.recipe.v2',
+        'schema_version': SCHEMA_VERSION,
         'job_id': job_id,
         'source': job.get('source'),
-        'release': job.get('release', {}).get('label'),
-        'revision': job.get('release', {}).get('revision'),
-        'baseline_revision': (profile.get('baseline') or {}).get('revision'),
+        'release': release.get('label'),
+        'revision': release.get('revision'),
+        'baseline_revision': baseline.get('revision'),
         'backend': profile.get('backend', 'rocm'),
         'context_size': profile.get('context_size'),
         'gpu_layers': profile.get('gpu_layers'),
         'engine_flags': profile.get('engine_flags') or profile.get('default_engine_flags') or [],
-        'host': {k: summary.get('host', {}).get(k) for k in ('system', 'release', 'machine')},
+        'host': {k: (summary.get('host') or {}).get(k) for k in ('system', 'release', 'machine')},
         'verdict': summary.get('status'),
         'metrics': result.get('metrics', {}),
+        # Canonical Part 5 blocks
+        'run': {
+            'id': job_id,
+            'created_at': summary.get('created_at'),
+            'autobench_version': AUTOBENCH_VERSION,
+            'adapter': (profile.get('command') or [None])[-1],
+            'harness_sha256': env_file_data.get('harness_sha256'),
+            'elapsed_seconds': summary.get('elapsed_seconds'),
+        },
+        'subject': subject,
+        'config': config_block,
+        'workload': workload_block,
+        'design': design_block,
+        'environment': env_block,
+        'preflight': summary.get('preflight') or result.get('preflight'),
+        'contention': result.get('contention'),
+        'summary': result.get('summary') or [],
+        'quality': result.get('quality'),
+        'lease': summary.get('lease') or {'kind': 'labflow' if _should_use_labflow(profile) else 'local'},
     }
+
+
+def cmd_export_recipe(db, state, args):
+    job_id, = resolve_job_ids(db, [args.job])
+    attempt, summary = latest_run_summary(state, job_id)
+    if not summary:
+        raise SystemExit(f'No completed summary.json found for {job_id[:8]}')
+    recipe = build_canonical_recipe(job_id, summary, run_dir=attempt)
     print(json.dumps(recipe, indent=2))
 
 

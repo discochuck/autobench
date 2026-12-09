@@ -21,6 +21,7 @@ class QueueTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.state = Path(directory.name)
         self.enterContext(patch.dict(os.environ, {'LABFLOW_STATE': str(self.state / 'labflow')}))
+        self.enterContext(patch('autobench._collect_environment', return_value={'platform_kind': 'test'}))
         self.db = autobench.open_db(self.state / 'state.sqlite')
         self.addCleanup(self.db.close)
         self.key = 'huggingface.co/team/model'
@@ -535,6 +536,7 @@ class TemplatesStagingAndGCTests(unittest.TestCase):
                     db.execute('INSERT INTO jobs VALUES (?, ?, ?, ?)',
                                (job_id, json.dumps(job), 'queued', 1.0))
                 with patch('autobench.labflow_recovery_pending', return_value=False), \
+                     patch('autobench._collect_environment', return_value={'platform_kind': 'test'}), \
                      patch('autobench._run_managed',
                            side_effect=autobench.subprocess.CalledProcessError(75, ['labflow'])):
                     autobench.run_job(db, state)
@@ -542,6 +544,7 @@ class TemplatesStagingAndGCTests(unittest.TestCase):
                 self.assertEqual(row[0], 'deferred')
 
                 with patch('autobench.labflow_recovery_pending', return_value=False), \
+                     patch('autobench._collect_environment', return_value={'platform_kind': 'test'}), \
                      patch('autobench._run_managed',
                            side_effect=autobench.subprocess.TimeoutExpired(['labflow'], 1)):
                     autobench.run_job(db, state)
@@ -599,6 +602,7 @@ class TemplatesStagingAndGCTests(unittest.TestCase):
                     (run_dir / 'result.json').write_text(json.dumps({'verdict': 'improved'}))
 
                 with patch('autobench.labflow_recovery_pending', return_value=False), \
+                     patch('autobench._collect_environment', return_value={'platform_kind': 'test'}), \
                      patch('autobench._run_managed', side_effect=fake_run):
                     autobench.run_job(db, state, gpu='1')
                 self.assertEqual(len(seen_cmds), 1)
