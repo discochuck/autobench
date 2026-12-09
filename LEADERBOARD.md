@@ -1,6 +1,6 @@
 # Autobench Leaderboard
 
-Aggregated from **12** completed hardware × model × engine runs.
+Aggregated from **13** completed hardware × model × engine runs.
 
 ## `Huihui-Qwen3.8-27B-abliterated-GSQ-RCO-IQ3_S.gguf`
 
@@ -33,3 +33,4 @@ Aggregated from **12** completed hardware × model × engine runs.
 | `prismml-eng/llama.cpp` | `prism-b12335-2a9effa` | **improved** | 79.8 | 77.8 | 3,381 | 2,181 | 7.34s | 7.57 GiB |
 | `opensensenova/llama.cpp` | `master-9214bdb55454` | **inconclusive** | 75.7 | 74.9 | 3,459 | 2,052 | 6.33s | 7.40 GiB |
 | `rustingstudio/rustingstrata` | `v1.7.0` | **regressed** | 87.7 | 64.1 | 2,781 | 898 | 1.26s | 7.55 GiB |
+| `rustingstudio/rustingstrata` | `v1.8.0` | **regressed** | 79.2 | 60.3 | 2,801 | 899 | 1.25s | 7.77 GiB |

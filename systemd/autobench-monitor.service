@@ -5,7 +5,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=%h/.t3/projects/autobench
-ExecStart=/usr/bin/python3 /home/uv/.t3/projects/autobench/monitor.py --host 127.0.0.1 --port 8770
+ExecStart=/usr/bin/python3 monitor.py --host 127.0.0.1 --port 8770
 Restart=always
 RestartSec=2
 
