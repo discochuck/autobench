@@ -77,6 +77,10 @@ See [sources.example.toml](sources.example.toml) for the full template. Set `[de
 
 ## Testing
 
+The worker retries interrupted Labflow reservations under its own runs directory before dispatching the next job on that GPU. Failed recovery keeps dispatch deferred. The Docker memory probe exits when its reader disconnects or stops acknowledging samples for 30 seconds. Windows Ollama uses WDDM counters and a private Windows Job Object for each server tree. The adapter requires Windows PowerShell and `curl.exe` on WSL, or `curl` on native Linux.
+
+Set `AUTOBENCH_TEST_DOCKER_IMAGE` to an existing local image with Python 3 to include the Docker client crash test. It runs with networking disabled and a simulated HIP driver. Set `AUTOBENCH_TEST_OLLAMA_EXE` to the WSL path of a staged Windows executable to test server ownership on an isolated loopback port.
+
 ```sh
 python3 -m unittest -v
 ```

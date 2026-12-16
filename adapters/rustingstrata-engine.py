@@ -270,21 +270,8 @@ def run(job, output):
 
     def start_sensor():
         nonlocal probe_proc, watch
-        subprocess.run(['docker', 'rm', '-f', sensor_name], stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, check=False)
-        rocm_gguf.command(
-            'docker', 'run', '--pull', 'never', '-d', '--name', sensor_name,
-            '--network', 'none', '--memory', '2g', '--device', '/dev/dxg',
-            '--label', 'autobench.labflow-job=' + os.environ['LABFLOW_JOB'],
-            '-e', 'HSA_ENABLE_DXG_DETECTION=1',
-            '-v', '/usr/lib/wsl/lib/libdxcore.so:/usr/lib/libdxcore.so:ro',
-            '-v', f'{output}:/models/{output.name}:ro',
-            '--entrypoint', '/bin/sleep', image, '86400',
-        )
-        probe_proc = subprocess.Popen(
-            ['docker', 'exec', sensor_name, 'python3', '-u', f'/models/{output.name}/memprobe.py'],
-            stdout=subprocess.PIPE, stderr=(output / 'sensor.stderr').open('w'), text=True,
-        )
+        cmd = rocm_gguf.rocm_sensor_command(sensor_name, image, output)
+        probe_proc = rocm_gguf.spawn_sensor(cmd, output)
         watch = rocm_gguf.Watch(probe_proc)
         deadline = time.monotonic() + 20
         while watch.last is None and time.monotonic() < deadline:
@@ -301,7 +288,7 @@ def run(job, output):
         cmd = [
             'docker', 'run', '--pull', 'never', '-d', '--name', cand_name,
             '--memory', '19g', '--memory-swap', '19g', '--device', '/dev/dxg',
-            '--label', 'autobench.labflow-job=' + os.environ['LABFLOW_JOB'],
+            *rocm_gguf.job_labels(),
             '-e', 'HSA_ENABLE_DXG_DETECTION=1',
             '-e', 'LD_LIBRARY_PATH=/opt/rocm/lib',
             '-v', '/usr/lib/wsl/lib/libdxcore.so:/usr/lib/libdxcore.so:ro',
@@ -456,22 +443,17 @@ def run(job, output):
             'attempts': [label for label, _, _ in arms],
         })
     finally:
-        stop_cand()
-        if watch:
-            watch.done.set()
-        if probe_proc:
-            probe_proc.terminate()
-            try:
-                probe_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                probe_proc.kill()
-        subprocess.run(['docker', 'rm', '-f', sensor_name], stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, check=False)
         try:
-            if restore_router:
-                subprocess.run(['docker', 'start', ROUTER], timeout=60, check=False)
+            try:
+                stop_cand()
+            finally:
+                rocm_gguf.stop_sensor(probe_proc, watch)
         finally:
-            signal.signal(signal.SIGTERM, previous_sigterm)
+            try:
+                if restore_router:
+                    subprocess.run(['docker', 'start', ROUTER], timeout=60, check=False)
+            finally:
+                signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 if __name__ == '__main__':

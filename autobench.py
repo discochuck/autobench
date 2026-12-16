@@ -717,7 +717,8 @@ def _should_use_labflow(profile):
 
 
 def labflow_recovery_pending(gpu=None):
-    directory = Path(os.environ.get('LABFLOW_STATE', str(Path.home() / '.local/state/labflow')))
+    base = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state'))
+    directory = Path(os.environ.get('LABFLOW_STATE', base / 'labflow')).expanduser()
     key = _gpu_key(gpu)
     if key == 'default':
         return (directory / 'recovery.json').exists()
@@ -742,6 +743,15 @@ def run_job(db, state, gpu=None):
             ).fetchall():
                 if _gpu_key(json.loads(stale_payload).get('profile', {}).get('gpu')) == target_gpu:
                     db.execute("UPDATE jobs SET state='failed', updated=? WHERE id=?", (time.time(), stale_id))
+        if labflow_recovery_pending(target_gpu):
+            # Labflow checks project ownership under its nonblocking GPU lock.
+            # A busy GPU, failed recovery or older CLI leaves dispatch deferred.
+            try:
+                subprocess.run(['labflow', 'recover', '--auto', '--max-attempts', '1',
+                                '--gpu', target_gpu, '--project-root', str((state / 'runs').resolve())],
+                               check=True)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                print(f'Labflow recovery unavailable: {exc}', file=sys.stderr)
         if labflow_recovery_pending(target_gpu):
             with db:
                 for jid, raw_payload in db.execute(

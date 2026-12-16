@@ -74,12 +74,19 @@ class QueueTests(unittest.TestCase):
         marker.write_text('{}')
         with patch('autobench.subprocess.run') as adapter:
             autobench.run_job(self.db, self.state)
-            adapter.assert_not_called()
+            adapter.assert_called_once_with(
+                ['labflow', 'recover', '--auto', '--max-attempts', '1', '--gpu', 'default',
+                 '--project-root', str((self.state / 'runs').resolve())], check=True)
         self.assertEqual(self.db.execute('SELECT state FROM jobs').fetchone()[0], 'deferred')
-        marker.unlink()
-        with patch('autobench.subprocess.run', side_effect=FileNotFoundError('runner missing')) as adapter:
+        def recover_then_dispatch(argv, **kwargs):
+            if argv[:2] == ['labflow', 'recover']:
+                marker.unlink()
+                return
+            self.assertEqual(argv[:2], ['labflow', 'run'])
+            raise FileNotFoundError('runner missing')
+        with patch('autobench.subprocess.run', side_effect=recover_then_dispatch) as adapter:
             autobench.run_job(self.db, self.state)
-            adapter.assert_called_once()
+            self.assertEqual(adapter.call_count, 2)
         self.assertEqual(self.db.execute('SELECT state FROM jobs').fetchone()[0], 'failed')
 
     def test_worker_receipt_and_report(self):
