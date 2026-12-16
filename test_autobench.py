@@ -703,6 +703,38 @@ class TemplatesStagingAndGCTests(unittest.TestCase):
         self.assertTrue(quality_suite_passed({'status': 'not_measured', 'retrieval': [{'passed': True}]}))
         self.assertFalse(quality_suite_passed({'status': 'not_measured', 'retrieval': [{'passed': False}]}))
 
+    def test_strata_feed_resolves_relative_and_absolute_urls(self):
+        import importlib.util
+        import io
+        import sys
+        adapters_dir = str(Path(__file__).resolve().parent / 'adapters')
+        if adapters_dir not in sys.path:
+            sys.path.insert(0, adapters_dir)
+        spec = importlib.util.spec_from_file_location(
+            'strata_engine_test', Path(__file__).resolve().parent / 'adapters' / 'strata-engine.py'
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        feed = {
+            'shape_engines': {
+                'packages': [
+                    {
+                        'shape': 'inkling2', 'platform': 'windows-x86_64', 'backend': 'hip',
+                        'archs': ['gfx1201'], 'url': 'strata-inkling-0.1.83.tar.gz', 'sha256': 'a' * 64,
+                    }
+                ]
+            }
+        }
+        class _Resp(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+        with patch.object(mod, 'urlopen', return_value=_Resp(json.dumps(feed).encode())):
+            pkg = mod.fetch_feed_package('v0.2.33')
+        self.assertEqual(
+            pkg['url'],
+            'https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-inkling-0.1.83.tar.gz',
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

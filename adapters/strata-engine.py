@@ -15,6 +15,7 @@ import sys
 import tarfile
 import threading
 import time
+from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 
 HERE = Path(__file__).resolve().parent
@@ -44,7 +45,10 @@ def fetch_feed_package(tag, *, shape='inkling2', platform='windows-x86_64', back
     for item in feed.get('shape_engines', {}).get('packages', []):
         if (item.get('shape') == shape and item.get('platform') == platform
                 and item.get('backend') == backend and arch in item.get('archs', [])):
-            return item
+            resolved = dict(item)
+            if resolved.get('url'):
+                resolved['url'] = urljoin(url, resolved['url'])
+            return resolved
     raise ValueError(f'No {shape}/{platform}/{backend}/{arch} package in Strata {tag} feed')
 
 
