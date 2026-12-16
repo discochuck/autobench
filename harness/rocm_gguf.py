@@ -1,5 +1,7 @@
 """Bounded, serialized hill-climb with raw evidence, HIP watchdog, and restoration."""
+import contextlib
 import datetime
+import http.client
 import importlib.util
 import hashlib
 import json
@@ -12,6 +14,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
 from . import bench_prompts as _bench_prompts
@@ -87,8 +91,22 @@ def sensor_command(name, image, path, flags):
             '--entrypoint', 'python3', image, '-u', path, '--heartbeat']
 
 
-def rocm_sensor_command(name, image, output, *, native_linux=False):
-    devices = (['--device', '/dev/kfd', '--device', '/dev/dri', '--group-add', 'video']
+def gpu_env_flags(gpu=None):
+    val = str(gpu or '').strip()
+    if val and val != 'default':
+        if not val.isdigit():
+            raise ValueError(f'Unsupported GPU selection for single-GPU ROCm container: {val!r}')
+        return ['-e', f'ROCR_VISIBLE_DEVICES={val}', '-e', f'HIP_VISIBLE_DEVICES={val}',
+                '-e', f'CUDA_VISIBLE_DEVICES={val}']
+    flags = []
+    for key in ('ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES'):
+        if value := os.environ.get(key):
+            flags += ['-e', f'{key}={value}']
+    return flags
+
+
+def rocm_sensor_command(name, image, output, *, native_linux=False, gpu=None):
+    devices = (['--device', '/dev/kfd', '--device', '/dev/dri', '--group-add', 'video', *gpu_env_flags(gpu)]
                if native_linux else ['--device', '/dev/dxg', '-e', 'HSA_ENABLE_DXG_DETECTION=1',
                                      '-v', '/usr/lib/wsl/lib/libdxcore.so:/usr/lib/libdxcore.so:ro'])
     return sensor_command(name, image, f'/models/{output.name}/memprobe.py', [
@@ -130,6 +148,7 @@ class Watch:
         self.process, self.last, self.error = process, None, None
         self.lock = threading.Lock()
         self.responses = set()
+        self.sockets = set()
         self.samples = []
         self.done = threading.Event()
         self.reader = threading.Thread(target=self.read, daemon=True)
@@ -143,9 +162,15 @@ class Watch:
                 self.error = reason
                 log('WATCHDOG', reason)
             responses = list(self.responses)
+            sockets = list(self.sockets)
         for response in responses:
             try:
                 response.fp.raw._sock.shutdown(socket.SHUT_RDWR)
+            except (AttributeError, OSError):
+                pass
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
             except (AttributeError, OSError):
                 pass
 
@@ -203,33 +228,61 @@ class Watch:
                 'full_benchmark_headroom_passed':all(r['gpu_free'] >= 256*MIB for r in rows)}
 
 
+@contextlib.contextmanager
+def open_watched_request(watch, url, data, headers, timeout=1800):
+    watch.check()
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+    path = (parsed.path or '/') + (f'?{parsed.query}' if parsed.query else '')
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == 'https' else http.client.HTTPConnection
+    conn = conn_cls(host, port, timeout=min(timeout, 15))
+    sock = None
+    try:
+        conn.connect()
+        sock = conn.sock
+        sock.settimeout(timeout)
+        with watch.lock:
+            if watch.error:
+                raise RuntimeError(watch.error)
+            watch.sockets.add(sock)
+        conn.request('POST', path, body=data, headers=headers)
+        response = conn.getresponse()
+        if response.status >= 400:
+            raise urllib.error.HTTPError(url, response.status, response.reason, response.headers, None)
+        watch.check()
+        yield response
+    except (OSError, http.client.HTTPException):
+        if watch.error:
+            raise RuntimeError(watch.error)
+        raise
+    finally:
+        if sock is not None:
+            with watch.lock:
+                watch.sockets.discard(sock)
+        conn.close()
+
+
 def streaming(tokens, count, watch):
     watch.check()
     payload = dict(prompt=tokens, n_predict=count, temperature=0, seed=42,
                    stream=True, cache_prompt=False, ignore_eos=False,
                    top_k=20, top_p=.95, min_p=0)
-    req = urllib.request.Request(BASE + '/completion', data=json.dumps(payload).encode(),
-                                 headers={'Content-Type':'application/json'})
     start, first, pieces, last = time.monotonic(), None, [], {}
-    with urllib.request.urlopen(req, timeout=1800) as response:
-        with watch.lock:
-            watch.responses.add(response)
-        try:
-            for line in response:
-                watch.check()
-                if not line.startswith(b'data:'):
-                    continue
-                event = json.loads(line[5:])
-                if 'error' in event:
-                    raise RuntimeError(str(event['error']))
-                if event.get('content'):
-                    first = first or time.monotonic()
-                    pieces.append(event['content'])
-                if event.get('stop'):
-                    last = event
-        finally:
-            with watch.lock:
-                watch.responses.discard(response)
+    with open_watched_request(watch, BASE + '/completion', json.dumps(payload).encode(),
+                              {'Content-Type': 'application/json'}, timeout=1800) as response:
+        for line in response:
+            watch.check()
+            if not line.startswith(b'data:'):
+                continue
+            event = json.loads(line[5:])
+            if 'error' in event:
+                raise RuntimeError(str(event['error']))
+            if event.get('content'):
+                first = first or time.monotonic()
+                pieces.append(event['content'])
+            if event.get('stop'):
+                last = event
     watch.check()
     text, timings = ''.join(pieces), last.get('timings', {})
     if not last or not timings.get('predicted_n') or first is None:

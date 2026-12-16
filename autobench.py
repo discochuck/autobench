@@ -749,8 +749,8 @@ def run_job(db, state, gpu=None):
             try:
                 subprocess.run(['labflow', 'recover', '--auto', '--max-attempts', '1',
                                 '--gpu', target_gpu, '--project-root', str((state / 'runs').resolve())],
-                               check=True)
-            except (OSError, subprocess.CalledProcessError) as exc:
+                               check=True, timeout=300)
+            except (OSError, subprocess.SubprocessError) as exc:
                 print(f'Labflow recovery unavailable: {exc}', file=sys.stderr)
         if labflow_recovery_pending(target_gpu):
             with db:
@@ -799,9 +799,7 @@ def run_job(db, state, gpu=None):
                 write(run / 'job.json', job)
             arguments = [str(run / 'job.json'), str(run)]
             if _should_use_labflow(profile):
-                command = ['labflow', 'run', '--project', str(run), '--priority', '0']
-                if target_gpu != 'default':
-                    command += ['--gpu', target_gpu]
+                command = ['labflow', 'run', '--project', str(run), '--priority', '0', '--gpu', target_gpu]
                 if profile.get('freeze_attempt'):
                     entry = run / 'entry.py'
                     entry.write_text('import os, sys\nos.execv(sys.argv[1], sys.argv[1:])\n')

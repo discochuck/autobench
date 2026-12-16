@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -76,6 +77,72 @@ signal.alarm = lambda seconds: alarm(2)
         finally:
             harness.stop_sensor(proc, None)
 
+    def test_watch_heartbeat_keeps_probe_alive_past_alarm(self):
+        code = FAKE_HIP + """
+import signal
+alarm = signal.alarm
+signal.alarm = lambda seconds: alarm(2)
+""" + (ROOT / 'harness/memprobe.py').read_text()
+        proc = harness.spawn_sensor([sys.executable, '-u', '-c', code, '--heartbeat'], self.root)
+        watch = harness.Watch(proc)
+        try:
+            deadline = time.monotonic() + 5
+            started = time.monotonic()
+            while (len(watch.samples) < 3 or time.monotonic() - started < 2.6) and time.monotonic() < deadline:
+                watch.check() if watch.last is not None else None
+                time.sleep(.1)
+            watch.check()
+            self.assertIsNone(proc.poll())
+            self.assertGreaterEqual(len(watch.samples), 3)
+        finally:
+            harness.stop_sensor(proc, watch)
+
+    def test_stalled_request_before_headers_is_interrupted_by_watch(self):
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.bind(('127.0.0.1', 0))
+        server.listen(2)
+        port = server.getsockname()[1]
+        accepted = []
+        done = threading.Event()
+        def accept_and_stall():
+            server.settimeout(0.5)
+            while not done.is_set():
+                try:
+                    conn, _ = server.accept()
+                    accepted.append(conn)
+                except OSError:
+                    if done.is_set():
+                        return
+        t = threading.Thread(target=accept_and_stall, daemon=True)
+        t.start()
+        def cleanup():
+            done.set()
+            server.close()
+            for conn in accepted:
+                conn.close()
+            t.join(timeout=2)
+        self.addCleanup(cleanup)
+
+        proc = harness.spawn_sensor(
+            [sys.executable, '-u', '-c',
+             f'import time; print({json.dumps(dict(SAMPLE, host_available=5*2**30))!r}); time.sleep(30)'],
+            self.root,
+        )
+        watch = harness.Watch(proc)
+        self.addCleanup(harness.stop_sensor, proc, watch)
+        deadline = time.monotonic() + 3
+        while watch.last is None and time.monotonic() < deadline:
+            time.sleep(.01)
+        watch.check()
+        timer = threading.Timer(.15, watch.trip, args=('Memory probe stale for more than 10 seconds',))
+        timer.start()
+        self.addCleanup(timer.cancel)
+        started = time.monotonic()
+        with patch.object(harness, 'BASE', f'http://127.0.0.1:{port}'):
+            with self.assertRaisesRegex(RuntimeError, 'probe stale'):
+                harness.streaming([1, 2], 4, watch)
+        self.assertLess(time.monotonic() - started, 3.0)
+
     def test_watch_acknowledges_real_samples_and_trips_on_low_memory(self):
         code = f"""import sys
 print({json.dumps(dict(SAMPLE, host_available=5*2**30))!r})
@@ -145,10 +212,11 @@ class WindowsServerTests(unittest.TestCase):
         self.addCleanup(ollama._stop_windows_server, server)
         deadline = time.monotonic() + 15
         while server.poll() is None and time.monotonic() < deadline:
-            if b'Listening on' in log.read_bytes():
+            if b'AUTOBENCH_SERVER_PID=' in log.read_bytes():
                 break
             time.sleep(.1)
         self.assertIsNone(server.poll(), log.read_bytes()[:800])
+        self.assertIn(b'AUTOBENCH_SERVER_START', log.read_bytes())
         self.assertIn(b'AUTOBENCH_SERVER_PID=', log.read_bytes())
         conflict = ollama._start_windows_server(exe, env, root / 'conflict.log')
         self.addCleanup(ollama._stop_windows_server, conflict)
@@ -204,17 +272,60 @@ class OllamaTests(unittest.TestCase):
     def test_native_docker_cleanup_requires_successful_launch_and_uses_id(self):
         watch = Mock()
         container_id = 'a' * 64
-        for conflict in (True, False):
-            with self.subTest(conflict=conflict), patch.object(subprocess, 'run') as run, \
-                 patch.object(ollama, '_watched_command', return_value=container_id.encode(),
-                              side_effect=RuntimeError('name conflict') if conflict else None), \
+        for mode in ('conflict', 'abort', 'stale_after_create'):
+            def fake_cmd(w, cmd, **kwargs):
+                if mode == 'conflict':
+                    raise RuntimeError('name conflict')
+                if mode == 'stale_after_create':
+                    cidfile = Path(cmd[cmd.index('--cidfile') + 1])
+                    cidfile.write_text(container_id + '\n')
+                    raise RuntimeError('Memory probe stale')
+                return container_id.encode()
+            with self.subTest(mode=mode), patch.object(subprocess, 'run') as run, \
+                 patch.object(ollama, '_watched_command', side_effect=fake_cmd), \
                  patch.object(ollama, '_http_json', side_effect=RuntimeError('abort')):
-                with self.assertRaisesRegex(RuntimeError, 'name conflict' if conflict else 'abort'):
+                expected = {'conflict': 'name conflict', 'abort': 'abort', 'stale_after_create': 'probe stale'}[mode]
+                with self.assertRaisesRegex(RuntimeError, expected):
                     ollama._measure_arm({'baseline_image': 'local'}, 'baseline', self.root / 'model',
                                         4096, [], 8, watch, 'control-before', self.root)
-                self.assertEqual([call.args[0] for call in run.call_args_list], [] if conflict else [
+                self.assertEqual([call.args[0] for call in run.call_args_list], [] if mode == 'conflict' else [
                     ['docker', 'logs', container_id], ['docker', 'rm', '-f', container_id],
                 ])
+                self.assertFalse((self.root / 'ollama-control-before.cid').exists())
+
+    def test_gpu_selection_enforced_for_windows_and_native_docker(self):
+        with patch.dict(os.environ, {'LABFLOW_GPU': '1'}), \
+             patch.object(ollama, '_start_windows_memprobe') as probe, \
+             patch.object(ollama, '_start_windows_server') as server:
+            with self.assertRaisesRegex(ValueError, 'default GPU selection'):
+                ollama.run(self.job, self.root)
+            probe.assert_not_called()
+            server.assert_not_called()
+        with self.assertRaisesRegex(ValueError, 'Unsupported GPU selection'):
+            harness.rocm_sensor_command('test', 'image', self.root, native_linux=True, gpu='0,1')
+        cmd = harness.rocm_sensor_command('test', 'image', self.root, native_linux=True, gpu='1')
+        for flag in ('ROCR_VISIBLE_DEVICES=1', 'HIP_VISIBLE_DEVICES=1', 'CUDA_VISIBLE_DEVICES=1'):
+            self.assertIn(flag, cmd)
+
+    def test_windows_launcher_early_exit_fails_before_http_probe(self):
+        probe = self.probe()
+        watch = ollama._WindowsMemWatch(probe)
+        self.addCleanup(harness.stop_sensor, probe, watch)
+        deadline = time.monotonic() + 3
+        while watch.last is None and time.monotonic() < deadline:
+            time.sleep(.01)
+        watch.check()
+        exited = self.child('raise SystemExit(1)', stdin=subprocess.PIPE)
+        exited.wait(timeout=4)
+        def launch(exe, env, log):
+            log.write_bytes(b'')
+            return exited
+        with patch.object(ollama, '_start_windows_server', side_effect=launch), \
+             patch.object(ollama, '_http_json') as http_call:
+            with self.assertRaisesRegex(RuntimeError, 'launcher exited early'):
+                ollama._measure_arm({'mode': 'windows-rocm', 'baseline_exe': 'ollama.exe'}, 'baseline',
+                                    self.root / 'model', 4096, [], 8, watch, 'control-before', self.root)
+            http_call.assert_not_called()
 
     def test_sigterm_and_watch_failure_close_only_owned_server(self):
         for event in ('term', 'memory'):

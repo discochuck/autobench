@@ -292,29 +292,21 @@ def run(job, output):
         start = time.monotonic()
         first_token = None
         chunks = []
-        request = Request(bench.BASE + '/completion', data=json.dumps(payload).encode(),
-                          headers={'Content-Type': 'application/json'})
-        watch.check()
         final = {}
-        with urlopen(request, timeout=1800) as response:
-            with watch.lock:
-                watch.responses.add(response)
-            try:
-                for line in response:
-                    watch.check()
-                    if line.startswith(b'data:'):
-                        event = json.loads(line[5:])
-                        if event.get('error'):
-                            raise RuntimeError(str(event['error']))
-                        if first_token is None and event.get('tokens'):
-                            first_token = time.monotonic() - start
-                        if trace and event.get('content'):
-                            chunks.append(time.monotonic() - start)
-                        if event.get('stop'):
-                            final = event
-            finally:
-                with watch.lock:
-                    watch.responses.discard(response)
+        with bench.open_watched_request(watch, bench.BASE + '/completion', json.dumps(payload).encode(),
+                                        {'Content-Type': 'application/json'}, timeout=1800) as response:
+            for line in response:
+                watch.check()
+                if line.startswith(b'data:'):
+                    event = json.loads(line[5:])
+                    if event.get('error'):
+                        raise RuntimeError(str(event['error']))
+                    if first_token is None and event.get('tokens'):
+                        first_token = time.monotonic() - start
+                    if trace and event.get('content'):
+                        chunks.append(time.monotonic() - start)
+                    if event.get('stop'):
+                        final = event
         watch.check()
         timings = final.get('timings', {})
         if trace:

@@ -73,7 +73,7 @@ $cards = foreach ($d in Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\DirectX\*') {
 }
 $card = @($cards | Sort-Object total -Descending)[0]
 if ($null -eq $card) { throw 'No active WDDM adapter' }
-Get-Counter -Counter "\GPU Adapter Memory($($card.id))\Dedicated Usage" -SampleInterval 1 -MaxSamples 21600 | ForEach-Object {
+Get-Counter -Counter "\GPU Adapter Memory($($card.id))\Dedicated Usage" -SampleInterval 1 -Continuous | ForEach-Object {
     $free = [int64]($card.total - [int64]$_.CounterSamples[0].CookedValue)
     if ($free -lt 0) { $free = [int64]0 }
     @{gpu_total=$card.total; gpu_free=$free} | ConvertTo-Json -Compress
@@ -91,15 +91,19 @@ def _is_wsl2() -> bool:
     return Path('/dev/dxg').exists() and Path('/mnt/c/Users/chuck').is_dir()
 
 
-def _watched_command(watch, cmd, *, timeout, data=None, **kwargs):
+def _watched_command(watch, cmd, *, timeout, data=None, on_poll=None, **kwargs):
     """Interrupt long imports and generations even while waiting for their first byte."""
     watch.check()
+    if on_poll is not None:
+        on_poll()
     deadline = time.monotonic() + timeout
     with subprocess.Popen(cmd, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs) as proc:
         try:
             while True:
                 watch.check()
+                if on_poll is not None:
+                    on_poll()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(cmd, timeout)
@@ -110,6 +114,8 @@ def _watched_command(watch, cmd, *, timeout, data=None, **kwargs):
                     # communicate retains the unsent input across a timeout.
                     data = None
             watch.check()
+            if on_poll is not None:
+                on_poll()
             if proc.returncode:
                 raise subprocess.CalledProcessError(proc.returncode, cmd, stdout, stderr)
             return stdout
@@ -118,13 +124,14 @@ def _watched_command(watch, cmd, *, timeout, data=None, **kwargs):
             raise
 
 
-def _http_json(watch, path: str, payload: dict | None = None, timeout: int = 300, *, windows=False) -> dict:
+def _http_json(watch, path: str, payload: dict | None = None, timeout: int = 300, *,
+               windows=False, on_poll=None) -> dict:
     data = json.dumps(payload).encode() if payload is not None else None
     cmd = [str(WIN_CURL) if windows else 'curl', '-q', '-fsS', '--noproxy', '*', '--max-time', str(timeout)]
     if data is not None:
         cmd += ['-H', 'Content-Type: application/json', '--data-binary', '@-']
     cmd.append(f'http://127.0.0.1:{PORT}{path}')
-    raw = _watched_command(watch, cmd, data=data, timeout=timeout + 15)
+    raw = _watched_command(watch, cmd, data=data, timeout=timeout + 15, on_poll=on_poll)
     return json.loads(raw)
 
 
@@ -249,17 +256,26 @@ def _wait_for_gpu_load(watch, start, idle_mib, log_path):
 
 
 def _measure_arm(staging: dict, target_key: str, fixture: Path, ctx: int, prefill_lengths: list[int],
-                 decode_tokens: int, watch: rocm_gguf.Watch, label: str, run_dir: Path) -> dict:
+                 decode_tokens: int, watch: rocm_gguf.Watch, label: str, run_dir: Path,
+                 gpu: str | None = None) -> dict:
     mode = staging.get('mode', 'docker-rocm')
     log_path = run_dir / f'server-{label}.log'
     proc = None
     container_id = None
 
     windows = mode == 'windows-rocm'
+    cid_path = None if windows else run_dir / f'ollama-{label}.cid'
+
+    def check_server():
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(f'Ollama launcher exited early. Check {log_path}.')
 
     def request(path, payload=None, timeout=300):
+        check_server()
         watch.check()
-        response = _http_json(watch, path, payload, timeout, windows=windows)
+        response = _http_json(watch, path, payload, timeout, windows=windows,
+                              on_poll=check_server if proc is not None else None)
+        check_server()
         watch.check()
         return response
 
@@ -274,9 +290,12 @@ def _measure_arm(staging: dict, target_key: str, fixture: Path, ctx: int, prefil
             proc = _start_windows_server(exe, env, log_path)
         else:
             image = staging[f'{target_key}_image']
+            cid_path.unlink(missing_ok=True)
             cmd = [
                 'docker', 'run', '-d', '--rm', '--name', f'autobench-ollama-{label}-{os.getpid()}',
+                '--cidfile', str(cid_path),
                 *rocm_gguf.job_labels(),
+                *rocm_gguf.gpu_env_flags(gpu),
                 '--device', '/dev/kfd', '--device', '/dev/dri',
                 '-p', f'127.0.0.1:{PORT}:11434',
                 '-e', 'OLLAMA_FLASH_ATTENTION=1',
@@ -286,18 +305,25 @@ def _measure_arm(staging: dict, target_key: str, fixture: Path, ctx: int, prefil
                 image,
             ]
             container_id = _watched_command(watch, cmd, timeout=60).decode().strip()
+            if not container_id and cid_path.is_file():
+                container_id = cid_path.read_text().strip()
             if not container_id:
                 raise RuntimeError('Docker did not return an Ollama container ID')
-        for _ in range(90):
+        started_seen = False
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
             watch.check()
             if proc is not None:
-                if proc.poll() is not None:
-                    raise RuntimeError(f'Ollama launcher exited early. Check {log_path}.')
-                # The launcher checks port ownership before emitting this marker.
-                with log_path.open('rb') as log:
-                    if b'AUTOBENCH_SERVER_PID=' not in log.read(4096):
-                        time.sleep(0.1)
-                        continue
+                check_server()
+                # The launcher verifies the listening socket belongs to its Job Object
+                # before emitting AUTOBENCH_SERVER_PID=.
+                head = log_path.read_bytes()[:8192]
+                if not started_seen and b'AUTOBENCH_SERVER_START' in head:
+                    t0 = time.monotonic()
+                    started_seen = True
+                if b'AUTOBENCH_SERVER_PID=' not in head:
+                    time.sleep(0.1)
+                    continue
             try:
                 request('/api/tags', timeout=5)
                 break
@@ -308,11 +334,12 @@ def _measure_arm(staging: dict, target_key: str, fixture: Path, ctx: int, prefil
         startup_s = time.monotonic() - t0
 
         if mode == 'windows-rocm':
+            check_server()
             mf_path = WIN_CACHE_ROOT / f'Modelfile-{label}'
             mf_path.write_text(f'FROM {_win_path(fixture)}\nPARAMETER num_ctx {ctx}\n')
             _watched_command(
                 watch, [str(exe), 'create', 'bench-model', '-f', _win_path(mf_path)],
-                cwd=exe.parent, env=env, timeout=300,
+                cwd=exe.parent, env=env, timeout=300, on_poll=check_server,
             )
         else:
             modelfile = f'FROM /weights/{fixture.name}\nPARAMETER num_ctx {ctx}\n'
@@ -387,14 +414,19 @@ def _measure_arm(staging: dict, target_key: str, fixture: Path, ctx: int, prefil
         if windows:
             if proc is not None:
                 _stop_windows_server(proc)
-        elif container_id:
-            try:
-                res = subprocess.run(['docker', 'logs', container_id], capture_output=True, text=True, timeout=10)
-                log_path.write_text((res.stdout or '') + '\n' + (res.stderr or ''))
-            except Exception:
-                pass
-            subprocess.run(['docker', 'rm', '-f', container_id], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=20, check=True)
+        else:
+            if not container_id and cid_path and cid_path.is_file():
+                container_id = cid_path.read_text().strip() or None
+            if cid_path:
+                cid_path.unlink(missing_ok=True)
+            if container_id:
+                try:
+                    res = subprocess.run(['docker', 'logs', container_id], capture_output=True, text=True, timeout=10)
+                    log_path.write_text((res.stdout or '') + '\n' + (res.stderr or ''))
+                except Exception:
+                    pass
+                subprocess.run(['docker', 'rm', '-f', container_id], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=20, check=True)
 
 
 def run(job: dict, run_dir: Path) -> None:
@@ -417,6 +449,12 @@ def run(job: dict, run_dir: Path) -> None:
     probe_proc = None
     watch = None
     is_win_mode = staging.get('mode') == 'windows-rocm'
+    gpu = str(profile.get('gpu') or os.environ.get('LABFLOW_GPU') or '').strip()
+    if is_win_mode:
+        if gpu and gpu != 'default':
+            raise ValueError(f'Windows Ollama adapter only supports default GPU selection, got {gpu!r}')
+    else:
+        rocm_gguf.gpu_env_flags(gpu)
 
     def interrupt(signum, _frame):
         raise SystemExit(128 + signum)
@@ -433,7 +471,7 @@ def run(job: dict, run_dir: Path) -> None:
             probe_proc = _start_windows_memprobe(run_dir)
             watch = _WindowsMemWatch(probe_proc)
         else:
-            cmd = rocm_gguf.rocm_sensor_command(sensor_name, SENSOR_IMAGE, run_dir, native_linux=True)
+            cmd = rocm_gguf.rocm_sensor_command(sensor_name, SENSOR_IMAGE, run_dir, native_linux=True, gpu=gpu)
             probe_proc = rocm_gguf.spawn_sensor(cmd, run_dir)
             watch = rocm_gguf.Watch(probe_proc)
         deadline = time.monotonic() + watch.startup_timeout
@@ -441,9 +479,9 @@ def run(job: dict, run_dir: Path) -> None:
             time.sleep(0.2)
         watch.check()
 
-        before = _measure_arm(staging, 'baseline', fixture, ctx, prefill_lengths, decode_tokens, watch, 'control-before', run_dir)
-        cand = _measure_arm(staging, 'candidate', fixture, ctx, prefill_lengths, decode_tokens, watch, 'candidate', run_dir)
-        after = _measure_arm(staging, 'baseline', fixture, ctx, prefill_lengths, decode_tokens, watch, 'control-after', run_dir)
+        before = _measure_arm(staging, 'baseline', fixture, ctx, prefill_lengths, decode_tokens, watch, 'control-before', run_dir, gpu=gpu)
+        cand = _measure_arm(staging, 'candidate', fixture, ctx, prefill_lengths, decode_tokens, watch, 'candidate', run_dir, gpu=gpu)
+        after = _measure_arm(staging, 'baseline', fixture, ctx, prefill_lengths, decode_tokens, watch, 'control-after', run_dir, gpu=gpu)
         watch.check()
         rows = [before, cand, after]
         with (run_dir / 'ledger.jsonl').open('w') as ledger:
@@ -478,6 +516,7 @@ def run(job: dict, run_dir: Path) -> None:
             'attempts': ['control-before', 'candidate', 'control-after'],
         })
     finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         try:
             rocm_gguf.stop_sensor(probe_proc, watch)
         finally:
