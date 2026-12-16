@@ -415,18 +415,32 @@ def _measure_arm(staging: dict, target_key: str, fixture: Path, ctx: int, prefil
             if proc is not None:
                 _stop_windows_server(proc)
         else:
-            if not container_id and cid_path and cid_path.is_file():
-                container_id = cid_path.read_text().strip() or None
-            if cid_path:
+            # Defer cancellation until Docker has removed the owned container.
+            cancelled = False
+
+            def defer_term(*_):
+                nonlocal cancelled
+                cancelled = True
+
+            previous = signal.signal(signal.SIGTERM, defer_term)
+            try:
+                if not container_id and cid_path.is_file():
+                    container_id = cid_path.read_text().strip()
+                if container_id:
+                    try:
+                        res = subprocess.run(['docker', 'logs', container_id], capture_output=True,
+                                             text=True, timeout=10)
+                        log_path.write_text((res.stdout or '') + '\n' + (res.stderr or ''))
+                    except Exception:
+                        pass
+                    finally:
+                        subprocess.run(['docker', 'rm', '-f', container_id], stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, timeout=20, check=True)
                 cid_path.unlink(missing_ok=True)
-            if container_id:
-                try:
-                    res = subprocess.run(['docker', 'logs', container_id], capture_output=True, text=True, timeout=10)
-                    log_path.write_text((res.stdout or '') + '\n' + (res.stderr or ''))
-                except Exception:
-                    pass
-                subprocess.run(['docker', 'rm', '-f', container_id], stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, timeout=20, check=True)
+            finally:
+                signal.signal(signal.SIGTERM, previous)
+                if cancelled:
+                    signal.raise_signal(signal.SIGTERM)
 
 
 def run(job: dict, run_dir: Path) -> None:
@@ -449,12 +463,13 @@ def run(job: dict, run_dir: Path) -> None:
     probe_proc = None
     watch = None
     is_win_mode = staging.get('mode') == 'windows-rocm'
-    gpu = str(profile.get('gpu') or os.environ.get('LABFLOW_GPU') or '').strip()
+    selection = profile.get('gpu')
+    gpu = str(selection if selection is not None else '').strip() or os.environ.get('LABFLOW_GPU', '').strip()
     if is_win_mode:
         if gpu and gpu != 'default':
             raise ValueError(f'Windows Ollama adapter only supports default GPU selection, got {gpu!r}')
     else:
-        rocm_gguf.gpu_env_flags(gpu)
+        gpu = rocm_gguf.single_gpu(gpu)
 
     def interrupt(signum, _frame):
         raise SystemExit(128 + signum)

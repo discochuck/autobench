@@ -293,6 +293,50 @@ class OllamaTests(unittest.TestCase):
                 ])
                 self.assertFalse((self.root / 'ollama-control-before.cid').exists())
 
+    def test_sigterm_during_logs_preserves_id_until_removal(self):
+        cid = 'b' * 64
+        path = self.root / 'ollama-control-before.cid'
+        calls = []
+
+        def launch(*args, **kwargs):
+            path.write_text(cid)
+            return cid.encode()
+
+        def docker(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[1] == 'logs':
+                signal.raise_signal(signal.SIGTERM)
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+
+        def interrupt(*_):
+            raise SystemExit(143)
+
+        previous = signal.signal(signal.SIGTERM, interrupt)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        with patch.object(ollama, '_watched_command', side_effect=launch), patch.object(
+                ollama, '_http_json', side_effect=RuntimeError('abort')), patch.object(
+                subprocess, 'run', side_effect=docker):
+            with self.assertRaisesRegex(SystemExit, '143'):
+                ollama._measure_arm({'baseline_image': 'local'}, 'baseline', self.root / 'model',
+                                    4096, [], 8, Mock(), 'control-before', self.root)
+        self.assertEqual(calls, [['docker', 'logs', cid], ['docker', 'rm', '-f', cid]])
+        self.assertFalse(path.exists())
+        self.assertIs(signal.getsignal(signal.SIGTERM), interrupt)
+
+    def test_inherited_gpu_masks_and_explicit_zero(self):
+        with patch.dict(os.environ, {'HIP_VISIBLE_DEVICES': '0,1'}, clear=True):
+            with self.assertRaises(ValueError):
+                harness.gpu_env_flags('default')
+            os.environ.update(HIP_VISIBLE_DEVICES='1', CUDA_VISIBLE_DEVICES='2')
+            with self.assertRaises(ValueError):
+                harness.gpu_env_flags()
+            os.environ['CUDA_VISIBLE_DEVICES'] = '1'
+            self.assertIn('ROCR_VISIBLE_DEVICES=1', harness.gpu_env_flags())
+            self.assertIn('HIP_VISIBLE_DEVICES=0', harness.gpu_env_flags(0))
+            self.job['profile']['gpu'] = 0
+            with self.assertRaisesRegex(ValueError, 'default GPU selection'):
+                ollama.run(self.job, self.root)
+
     def test_gpu_selection_enforced_for_windows_and_native_docker(self):
         with patch.dict(os.environ, {'LABFLOW_GPU': '1'}), \
              patch.object(ollama, '_start_windows_memprobe') as probe, \

@@ -91,18 +91,28 @@ def sensor_command(name, image, path, flags):
             '--entrypoint', 'python3', image, '-u', path, '--heartbeat']
 
 
+def single_gpu(gpu=None):
+    val = '' if gpu is None else str(gpu).strip()
+    if val in ('', 'default'):
+        masks = {os.environ[key].strip() for key in GPU_KEYS if key in os.environ}
+        if not masks:
+            return 'default'
+        if len(masks) != 1:
+            raise ValueError('Conflicting GPU visibility settings')
+        val = masks.pop()
+    if not val.isascii() or not val.isdigit():
+        raise ValueError(f'Unsupported GPU selection for single-GPU ROCm container: {val!r}')
+    return val
+
+
+GPU_KEYS = ('ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES')
+
+
 def gpu_env_flags(gpu=None):
-    val = str(gpu or '').strip()
-    if val and val != 'default':
-        if not val.isdigit():
-            raise ValueError(f'Unsupported GPU selection for single-GPU ROCm container: {val!r}')
-        return ['-e', f'ROCR_VISIBLE_DEVICES={val}', '-e', f'HIP_VISIBLE_DEVICES={val}',
-                '-e', f'CUDA_VISIBLE_DEVICES={val}']
-    flags = []
-    for key in ('ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES'):
-        if value := os.environ.get(key):
-            flags += ['-e', f'{key}={value}']
-    return flags
+    val = single_gpu(gpu)
+    if val == 'default':
+        return []
+    return [arg for key in GPU_KEYS for arg in ('-e', f'{key}={val}')]
 
 
 def rocm_sensor_command(name, image, output, *, native_linux=False, gpu=None):
