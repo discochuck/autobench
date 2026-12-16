@@ -16,7 +16,8 @@ from urllib.request import Request, urlopen
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from autobench import SHA, write
-from benchmark_workloads import judge_gguf_screen
+from harness.screen import measure_screen
+from autobench_stats import reps_for_length
 from harness import bench_prompts, rocm_gguf
 
 REPO = 'RustingStudio/RustingStrata'
@@ -202,6 +203,8 @@ def stream_chat(base, model_id, prompt_text, max_tokens, watch):
         'text': ''.join(pieces),
         'ttft_s': first,
         'wall_s': wall,
+        'sources': {'prefill': 'server' if timings.get('prompt_per_second') or timings.get('prompt_ms') else 'client_estimate',
+                    'decode': 'server' if timings.get('predicted_per_second') or timings.get('predicted_ms') else 'client_estimate'},
         'timings': {
             'prompt_n': int(prompt_n),
             'cache_n': int(cached_n),
@@ -355,8 +358,8 @@ def run(job, output):
 
             prefills = {}
             for length in prefill_lengths:
-                reps = 1 if length > 65536 else (2 if length >= 32768 else 3)
-                if length < 32768:
+                warmups, reps = reps_for_length(length)
+                for _ in range(warmups):
                     warm_prompt, _, _ = build_exact_prompt(base_url, length, seed=length + 1000)
                     stream_chat(base_url, model_id, warm_prompt, 4, watch)
                 probes = []
@@ -365,7 +368,6 @@ def run(job, output):
                     row = stream_chat(base_url, model_id, prompt_text, context_decode_tokens, watch)
                     if row['timings']['cache_n'] != 0:
                         raise RuntimeError(f'Unexpected prompt cache reuse in {length}-token probe')
-                    # Normalize prompt_n label bucket to target length for cross-arm alignment
                     probes.append(row)
                 summary_timings = {
                     'prompt_per_second': statistics.median(r['timings']['prompt_per_second'] for r in probes),
@@ -412,56 +414,26 @@ def run(job, output):
             subprocess.run(['docker', 'stop', '-t', '120', ROUTER], check=True, timeout=140)
         start_sensor()
 
-        # Symmetric speed arms first: retrieval runs after all speed arms complete.
-        arms = [
-            ('control-before', staging['baseline_bin']),
-            ('candidate', staging['candidate_bin']),
-            ('control-after', staging['baseline_bin']),
-        ]
         rows = []
-        for label, binary in arms:
+        def measure(arm, label):
+            binary = staging[arm + '_bin']
             row = measure_arm(label, Path(binary), False)
             rows.append(row)
             with (output / 'ledger.jsonl').open('a') as ledger:
                 ledger.write(json.dumps(row) + '\n')
             write(output / 'progress.json', {'stage': 'screening', 'last': label, 'completed_runs': len(rows)})
+            return row
 
-        before, candidate, after = rows
+        result = measure_screen(profile, measure)
+        write(output / 'performance.json', result)
         quality = {}
         for role, binary in [('baseline', staging['baseline_bin']), *([] if same_build else [('candidate', staging['candidate_bin'])])]:
             q_row = measure_arm(f'quality-{role}', Path(binary), True)
             quality[role] = {'status': 'not_measured', 'retrieval': q_row['retrieval']}
         write(output / 'quality.json', quality)
 
-        measured = [
-            ('Decode (tok/s)', lambda row: row['c1_decode']),
-            ('TTFT (s)', lambda row: row['ttft_short_s']),
-            ('Startup (s)', lambda row: row['startup_s']),
-            ('GPU peak (MiB)', lambda row: row['memory']['gpu_peak_used_mib']),
-            *[(f'{length // 1024}K prefill (tok/s)',
-               lambda row, k=str(length): row['prefills'][k]['timings']['prompt_per_second'])
-              for length in prefill_lengths],
-            *[(f'{length // 1024}K decode (tok/s)',
-               lambda row, k=str(length): row['prefills'][k]['timings']['predicted_per_second'])
-              for length in prefill_lengths
-              if all('predicted_per_second' in r['prefills'][str(length)]['timings'] for r in rows)],
-        ]
-        metrics = {
-            name: {'baseline': round((fn(before) + fn(after)) / 2, 3), 'matched': round(fn(candidate), 3)}
-            for name, fn in measured
-        }
-        verdict, reason, verdict_details = judge_gguf_screen(
-            before, candidate, after, prefill_lengths,
-            same_build=same_build, quality=quality, context_size=ctx,
-        )
-        write(output / 'result.json', {
-            'verdict': verdict,
-            'metrics': metrics,
-            'quality': quality,
-            'reason': reason,
-            'verdict_details': verdict_details,
-            'attempts': [label for label, _ in arms],
-        })
+        result.update(quality=quality, same_build=same_build)
+        write(output / 'result.json', result)
     finally:
         stop_cand()
         if watch:

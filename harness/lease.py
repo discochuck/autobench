@@ -11,6 +11,9 @@ import socket
 import subprocess
 import time
 from typing import Any, Callable
+from urllib.request import Request, urlopen
+
+from harness.contention import device_memory, compute_reserve_mib
 
 from harness.compat import acquire_file_lock, release_file_lock
 
@@ -116,6 +119,52 @@ def detect_daily_driver(
     return {'detected': False, 'kind': 'none', 'identity': None}
 
 
+def _check_inference():
+    base = os.environ.get('AUTOBENCH_ROUTER_URL', 'http://127.0.0.1:8080').rstrip('/')
+    with urlopen(base + '/health', timeout=5) as response:
+        if json.load(response).get('status') != 'ok':
+            raise RuntimeError('Router health check failed')
+    payload = {'prompt': 'hi', 'n_predict': 1, 'temperature': 0, 'cache_prompt': False}
+    if model := os.environ.get('AUTOBENCH_ROUTER_MODEL'):
+        payload['model'] = model
+    req = Request(base + '/completion', data=json.dumps(payload).encode(),
+                  headers={'Content-Type': 'application/json'})
+    with urlopen(req, timeout=30) as response:
+        result = json.load(response)
+    if result.get('error') or not (result.get('content') or result.get('tokens') or result.get('tokens_predicted') == 1):
+        raise RuntimeError('Router canary failed')
+
+
+def _restore(marker_path, run):
+    container = json.loads(marker_path.read_text())['container']
+    proc = run(['docker', 'start', container], timeout=60.0)
+    if proc.returncode:
+        raise RuntimeError(f'Local recovery failed for {container}: {proc.stderr}')
+    deadline = time.monotonic() + 120
+    while True:
+        try:
+            _check_inference()
+            break
+        except (OSError, ValueError, RuntimeError) as exc:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f'Router did not recover: {exc}') from exc
+            time.sleep(1)
+    marker_path.unlink()
+    return container
+
+
+def check_capacity(need, gpu='default'):
+    if need is None:
+        return
+    if need < 0:
+        raise ValueError('Negative VRAM requirement')
+    if gpu not in ('default', '0'):
+        raise RuntimeError('Explicit standalone capacity checks currently require the primary GPU')
+    free = device_memory().get('vram_free_mib')
+    if free is None or free < need + compute_reserve_mib(is_display=True):
+        raise RuntimeError(f'Cannot verify {need} MiB plus display reserve (free={free})')
+
+
 class LocalLease:
     """Standalone GPU execution lease with flock, daily-driver detection, and optional safe pause/restore."""
 
@@ -142,8 +191,8 @@ class LocalLease:
 
     def __enter__(self) -> LocalLease:
         self.state.mkdir(parents=True, exist_ok=True)
-        safe = ''.join(c if c.isalnum() or c in ('-', '_', ',') else '_' for c in self.gpu)
-        lock_path = self.state / f'local-gpu-{safe}.lock'
+        # One shared router and recovery marker require a single local lock.
+        lock_path = self.state / 'local-gpu-default.lock'
         self._lock_fh = lock_path.open('a+')
         try:
             acquire_file_lock(self._lock_fh, blocking=False)
@@ -186,12 +235,15 @@ class LocalLease:
             tmp = self.recovery_path.with_suffix('.tmp')
             tmp.write_text(json.dumps(marker, indent=2) + '\n')
             tmp.replace(self.recovery_path)
-            proc = self._runner(['docker', 'stop', '-t', '120', container], timeout=140.0)
-            if proc.returncode != 0:
-                self.recovery_path.unlink(missing_ok=True)
-                self._release_lock()
-                raise RuntimeError(f'Failed to pause daily-driver container {container}: {proc.stderr}')
             self._paused_container = container
+            try:
+                proc = self._runner(['docker', 'stop', '-t', '120', container], timeout=140.0)
+                stopped = self._runner(['docker', 'inspect', '--format', '{{.State.Running}}', container], timeout=10)
+                if proc.returncode or stopped.returncode or stopped.stdout.strip() != 'false':
+                    raise RuntimeError(f'Failed to pause daily-driver container {container}: {proc.stderr}')
+            except BaseException:
+                self.__exit__(None, None, None)
+                raise
             self.daily_driver = {**dd, 'action': 'paused'}
         else:
             self.daily_driver = {**dd, 'action': 'none'}
@@ -206,35 +258,22 @@ class LocalLease:
                 self._lock_fh = None
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        restore_err: str | None = None
-        if self._paused_container:
-            try:
-                proc = self._runner(['docker', 'start', self._paused_container], timeout=60.0)
-                if proc.returncode != 0:
-                    restore_err = f'docker start {self._paused_container} failed: {proc.stderr}'
-                else:
-                    self.recovery_path.unlink(missing_ok=True)
-                    self.daily_driver['action'] = 'paused_and_restored'
-            except Exception as err:
-                restore_err = str(err)
-        self._release_lock()
-        if restore_err and exc is None:
-            raise RuntimeError(f'Failed to restore paused server: {restore_err}')
+        try:
+            if self._paused_container:
+                _restore(self.recovery_path, self._runner)
+                self.daily_driver['action'] = 'paused_and_restored'
+        finally:
+            self._release_lock()
 
 
 def recover_local(state: str | Path, *, runner: Runner | None = None) -> dict[str, Any]:
-    """Recover a daily-driver server left paused by standalone Autobench."""
-    run = runner or _default_runner
-    marker_path = Path(state) / 'autobench-recovery.json'
-    if not marker_path.is_file():
+    marker = Path(state) / 'autobench-recovery.json'
+    if not marker.is_file():
         return {'recovered': False, 'message': 'No pending local recovery marker.'}
-    marker = json.loads(marker_path.read_text())
-    start_cmd = marker.get('start_cmd') or ['docker', 'start', marker['container']]
-    proc = run(start_cmd, timeout=60.0)
-    if proc.returncode != 0:
-        raise RuntimeError(f'Local recovery failed ({start_cmd}): {proc.stderr}')
-    marker_path.unlink(missing_ok=True)
-    return {'recovered': True, 'container': marker.get('container'), 'message': f'Restored {marker.get("container")}'}
+    with (Path(state) / 'local-gpu-default.lock').open('a+') as lock:
+        acquire_file_lock(lock, blocking=False)
+        container = _restore(marker, runner or _default_runner)
+    return {'recovered': True, 'container': container, 'message': f'Restored {container}'}
 
 
 def build_labflow_command(

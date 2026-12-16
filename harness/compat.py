@@ -56,18 +56,9 @@ def popen_isolated_kwargs() -> dict[str, Any]:
 
 def terminate_process_tree(proc: subprocess.Popen[Any], *, grace: float = 30.0) -> None:
     """Gracefully terminate a spawned process tree (TERM -> grace -> KILL) on POSIX and Windows."""
-    if proc.poll() is not None:
-        return
     if sys.platform == 'win32':
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=grace)
+        if proc.poll() is not None:
             return
-        except subprocess.TimeoutExpired:
-            pass
         subprocess.run(
             ['taskkill', '/PID', str(proc.pid), '/T', '/F'],
             stdout=subprocess.DEVNULL,
@@ -94,7 +85,7 @@ def terminate_process_tree(proc: subprocess.Popen[Any], *, grace: float = 30.0) 
             pass
     try:
         proc.wait(timeout=grace)
-        return
+        # Descendants can outlive the adapter leader.
     except subprocess.TimeoutExpired:
         pass
     try:

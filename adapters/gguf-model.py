@@ -23,14 +23,15 @@ for _p in (str(HERE), str(HERE.parent)):
         sys.path.insert(0, _p)
 from autobench import candidates, digest, stage_model, write
 from autobench_stats import (
-    DEFAULT_DELTAS, NoiseRegistry, abba_design, evaluate_samples, reps_for_length,
+    DEFAULT_DELTAS, reps_for_length,
 )
 from benchmark_workloads import (
-    Checkpoints, REPAIR_TASKS, baseline_spread, judge_gguf_screen, percentile, quality_suite_passed,
+    Checkpoints, REPAIR_TASKS, percentile, quality_suite_passed,
 )
+from harness.screen import measure_screen
 from harness.backends import docker_device_flags
 from harness.effective_config import (
-    compare_effective_configs, explicit_perf_flags, parse_effective_config, parse_system_info,
+    explicit_perf_flags, parse_effective_config, parse_system_info,
 )
 from harness.environment import detect_platform
 
@@ -411,7 +412,7 @@ def run(job, output):
         'workloads': hashlib.sha256((HERE / 'benchmark_workloads.py').read_bytes()).hexdigest(),
         'host': tuple(platform.uname()), 'power': power,
     })
-    checkpoints = Checkpoints(output, contract, same_build and not profile.get('tuning_sweep'), write)
+    checkpoints = Checkpoints(output, contract, False, write)
 
     class Experiment(bench.Experiment):
         def __init__(self):
@@ -663,61 +664,10 @@ def run(job, output):
         if profile.get('hillclimb'):
             climb(experiment, bench, configurations['baseline'], output, profile.get('quality_screen', True))
             return
-        before, candidate, after = [
-            experiment.measure(configurations[name], label)
-            for name, label in [('baseline', 'control-before'), ('candidate', 'candidate'),
-                                ('baseline', 'control-after')]
-        ]
-        metrics = {}
-        measured = [
-            ('Decode (tok/s)', lambda row: row['c1_decode']),
-            ('TTFT (s)', lambda row: row['ttft_short_s']),
-            ('Startup (s)', lambda row: row['startup_s']),
-            ('GPU peak (MiB)', lambda row: row['memory']['gpu_peak_used_mib']),
-            *[(f'{length // 1024}K prefill (tok/s)' if length >= 1024 else f'{length}-token prefill (tok/s)',
-               lambda row, length=length: row['prefills'][str(length)]['timings']['prompt_per_second'])
-              for length in prefill_lengths],
-        ]
-        if context_decode_tokens > 1:
-            for length in prefill_lengths:
-                key = str(length)
-                if all('predicted_per_second' in row['prefills'][key]['timings']
-                       for row in (before, candidate, after)):
-                    name = f'{length // 1024}K decode (tok/s)' if length >= 1024 else f'{length}-token decode (tok/s)'
-                    measured.append((
-                        name,
-                        lambda row, key=key: row['prefills'][key]['timings']['predicted_per_second'],
-                    ))
-        for label, extract in measured:
-            metrics[label] = {'baseline': round((extract(before) + extract(after)) / 2, 3),
-                              'matched': round(extract(candidate), 3)}
-        verdict, reason, verdict_details = judge_gguf_screen(
-            before, candidate, after, prefill_lengths, same_build=same_build, context_size=bench.CTX,
-        )
-        eff_match, eff_diffs = compare_effective_configs(
-            before.get('effective_config') or {},
-            candidate.get('effective_config') or {},
-        )
-        if not eff_match:
-            verdict = 'blocked'
-            diff_summary = ', '.join(
-                f"{d['key']} ({d['baseline']} -> {d['candidate']})" for d in eff_diffs
-            )
-            reason = f'Blocked: effective server config differed between arms: {diff_summary}'
-        result = {
-            'verdict': verdict, 'metrics': metrics, 'reused_probe_sets': checkpoints.reused,
-            'screening_tier': 'short' if short else 'full',
-            'reason': reason, 'verdict_details': verdict_details,
-            'config': {
-                'requested_args': configurations['candidate']['args'],
-                'effective': candidate.get('effective_config') or {},
-                'baseline_effective': before.get('effective_config') or {},
-                'effective_match': eff_match,
-                'diffs': eff_diffs,
-            },
-        }
-        if same_build:
-            result['baseline_spread'] = baseline_spread((before, candidate, after), measured)
+        result = measure_screen(profile, lambda arm, label: experiment.measure(configurations[arm], label))
+        result.update(screening_tier='short' if short else 'full', same_build=same_build,
+                      reused_probe_sets=checkpoints.reused)
+        result['config']['requested_args'] = configurations['candidate']['args']
         write(output / 'performance.json', result)
         if profile.get('quality_screen', True):
             result['quality'] = {}
@@ -759,11 +709,6 @@ def run(job, output):
             result['quality_screen_passed'] = all(
                 quality_suite_passed(suite) for suite in result['quality'].values()
             )
-            verdict, reason, verdict_details = judge_gguf_screen(
-                before, candidate, after, prefill_lengths,
-                same_build=same_build, quality=result['quality'], context_size=bench.CTX,
-            )
-            result.update(verdict=verdict, reason=reason, verdict_details=verdict_details)
         write(output / 'result.json', result)
     finally:
         try:

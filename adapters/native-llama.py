@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 import socket
-import statistics
+import signal
 import subprocess
 import sys
 import time
@@ -19,10 +19,13 @@ for _p in (str(HERE), str(HERE.parent)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from autobench_stats import abba_design, reps_for_length
+from autobench_stats import reps_for_length
 from harness.bench_prompts import document as make_doc
-from harness.compat import popen_isolated_kwargs, terminate_process_tree
-from harness.effective_config import compare_effective_configs, explicit_perf_flags, parse_effective_config
+from harness.contention import ArmMonitor, device_memory, estimate_kv_bytes, preflight_vram_check
+from harness.gguf_info import inventory
+from harness.native_build import file_sha, prepare_native
+from harness.screen import schedule, summarize, timing_samples
+from harness.effective_config import explicit_perf_flags, parse_effective_config
 
 
 def _free_port() -> int:
@@ -96,7 +99,7 @@ def run(job: dict[str, Any], out_dir: Path) -> None:
         raise RuntimeError('A GPU lease is required (set AUTOBENCH_LEASE via autobench or run under labflow)')
     profile = job.get('profile') or {}
     base_bin = profile.get('baseline_bin')
-    cand_bin = profile.get('candidate_bin') or base_bin
+    cand_bin = profile.get('candidate_bin')
     if not base_bin or not cand_bin:
         raise RuntimeError('native-llama adapter requires profile.baseline_bin (and candidate_bin)')
     model_path = job.get('model_path') or profile.get('fixture')
@@ -107,9 +110,31 @@ def run(job: dict[str, Any], out_dir: Path) -> None:
     gpu_layers = str(profile.get('gpu_layers', 99))
     prefill_lengths = [int(x) for x in (profile.get('prefill_lengths') or [4096, 32768])]
     decode_tokens = int(profile.get('context_decode_tokens', 128))
-    blocks = int(profile.get('blocks', 2))
     soak_s = float(profile.get('soak_s', 0))
-    design = abba_design(blocks=blocks, seed=profile.get('randomization_seed', 42))
+    design = schedule(profile)
+    if any(n < 1 or n + decode_tokens > ctx for n in prefill_lengths):
+        raise ValueError('Input plus generated tokens exceeds allocated context')
+    provenance = out_dir / 'build-provenance.json'
+    revisions = (profile['baseline']['revision'], job['release']['revision'])
+    if not provenance.exists():
+        prepare_native(out_dir, job['source'], revisions, (base_bin, cand_bin), profile.get('backend'))
+    arms = json.loads(provenance.read_text())['arms']
+    if tuple(arms[role]['commit_sha'] for role in ('baseline', 'candidate')) != revisions:
+        raise ValueError('Build provenance does not match job revisions')
+    hashes = {role: file_sha(path) for role, path in [('baseline', base_bin), ('candidate', cand_bin)]}
+    same = job['release']['revision'] == profile['baseline']['revision']
+    if same != (hashes['candidate'] == hashes['baseline']):
+        raise ValueError('Binary identity does not match A/A or A/B design')
+    preflight = {'decision': 'unavailable', 'reason': 'VRAM telemetry unavailable'}
+    memory = device_memory()
+    if memory.get('vram_total_mib') and int(gpu_layers) > 0:
+        kv = estimate_kv_bytes(inventory(model_path), ctx)
+        preflight = preflight_vram_check(vram_total_mib=memory['vram_total_mib'],
+            vram_free_mib=memory['vram_free_mib'], model_bytes=Path(model_path).stat().st_size,
+            kv_bytes=kv)
+        if preflight['decision'] == 'refuse':
+            (out_dir / 'preflight.json').write_text(json.dumps(preflight))
+            raise RuntimeError(preflight['reason'])
 
     common_flags = [
         '--model', str(model_path),
@@ -123,25 +148,25 @@ def run(job: dict[str, Any], out_dir: Path) -> None:
     ]
 
     samples: list[dict[str, Any]] = []
-    effective_by_arm: dict[str, dict[str, Any]] = {}
+    configs, reports = [], []
     prompt_cache: dict[int, list[int]] = {}
     sentinel_drifts: list[dict[str, Any]] = []
 
     for item in design['schedule']:
         arm = item['arm']
         launch = item['launch']
-        block = item['block']
         binary = base_bin if arm == 'baseline' else cand_bin
         port = int(profile.get('server_port') or _free_port())
         base_url = f'http://127.0.0.1:{port}'
         cmd = [str(binary), *common_flags, '--port', str(port)]
         log_path = out_dir / f'launch-{launch:02d}-{arm}.log'
-        with log_path.open('w') as log_fh:
+        if file_sha(binary) != arms[arm]['binary_sha256']:
+            raise RuntimeError(f'{arm} executable changed after identification')
+        with ArmMonitor() as monitor, log_path.open('w') as log_fh:
             proc = subprocess.Popen(
                 cmd,
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
-                **popen_isolated_kwargs(),
             )
             try:
                 # Wait for /health
@@ -169,7 +194,9 @@ def run(job: dict[str, Any], out_dir: Path) -> None:
                 log_fh.flush()
                 startup_log = log_path.read_text(errors='replace')
                 eff = parse_effective_config(props, startup_log, requested_args=cmd[1:])
-                effective_by_arm.setdefault(arm, eff)
+                if eff.get('n_ctx') != ctx:
+                    raise RuntimeError(f'Could not confirm requested context {ctx} on {arm}')
+                configs.append((arm, eff))
 
                 # Prepare exact token prompts once
                 for length in prefill_lengths:
@@ -191,71 +218,40 @@ def run(job: dict[str, Any], out_dir: Path) -> None:
                         probe = _stream_completion(base_url, toks, decode_tokens, ignore_eos=True)
                         t_e = time.time()
                         timings = probe['timings']
-                        if timings.get('cache_n', 0) != 0:
-                            raise RuntimeError(f'Unexpected prompt cache reuse (cache_n={timings.get("cache_n")})')
-                        if timings.get('prompt_n') and int(timings['prompt_n']) != length:
-                            raise RuntimeError(f'Prompt length mismatch: expected {length}, got {timings["prompt_n"]}')
-                        base_rec = {
-                            'arm': arm, 'launch': launch, 'block': block, 'length': length, 'rep': rep,
-                            'prompt_n': timings.get('prompt_n', length), 'cache_n': timings.get('cache_n', 0),
-                            'predicted_n': timings.get('predicted_n', decode_tokens),
-                            't_start': t_s, 't_end': t_e,
-                        }
-                        if pps := timings.get('prompt_per_second'):
-                            samples.append({**base_rec, 'metric': 'prefill', 'unit': 'tok/s', 'value': float(pps), 'source': 'server'})
-                        if dps := timings.get('predicted_per_second'):
-                            samples.append({**base_rec, 'metric': 'decode', 'unit': 'tok/s', 'value': float(dps), 'source': 'server'})
-                        if probe.get('ttft_s') is not None:
-                            samples.append({**base_rec, 'metric': 'ttft', 'unit': 's', 'value': float(probe['ttft_s']), 'source': 'client'})
-                        if probe.get('itl_p95_s') is not None:
-                            samples.append({**base_rec, 'metric': 'itl_p95', 'unit': 's', 'value': float(probe['itl_p95_s']), 'source': 'client'})
+                        if not timings.get('prompt_per_second') or not timings.get('predicted_per_second'):
+                            raise RuntimeError('Incomplete server throughput timings')
+                        if timings.get('predicted_n') != decode_tokens:
+                            raise RuntimeError('Incomplete decode timing')
+                        samples.extend(dict(s, t_start=t_s, t_end=t_e)
+                                       for s in timing_samples(item, length, rep, probe))
 
                 sent_end = _stream_completion(base_url, prompt_cache[prefill_lengths[0]][:128], 64, ignore_eos=True)
                 s1 = float((sent_end['timings'] or {}).get('predicted_per_second') or 0.0)
+                if not s0 or not s1:
+                    raise RuntimeError('Missing sentinel timing')
                 drift = abs(s1 - s0) / max(s0, 1e-9) * 100.0 if s0 > 0 else 0.0
                 sentinel_drifts.append({'launch': launch, 'arm': arm, 'sentinel_drift_pct': round(drift, 3)})
             finally:
-                terminate_process_tree(proc, grace=15.0)
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+        reports.append(monitor.report(item, drift))
 
-    eff_match, eff_diffs = compare_effective_configs(
-        effective_by_arm.get('baseline') or {},
-        effective_by_arm.get('candidate') or {},
-    )
-
-    # Summarize simple legacy metrics map alongside canonical raw samples[]
-    metrics: dict[str, dict[str, float]] = {}
-    for m in ('prefill', 'decode', 'ttft'):
-        for length in prefill_lengths:
-            b_vals = [s['value'] for s in samples if s['arm'] == 'baseline' and s['metric'] == m and s['length'] == length]
-            c_vals = [s['value'] for s in samples if s['arm'] == 'candidate' and s['metric'] == m and s['length'] == length]
-            if b_vals and c_vals:
-                lbl = f'{length // 1024}K {m}' if length >= 1024 else f'{length} {m}'
-                metrics[lbl] = {
-                    'baseline': round(statistics.median(b_vals), 3),
-                    'matched': round(statistics.median(c_vals), 3),
-                }
-
-    result: dict[str, Any] = {
-        'samples': samples,
-        'metrics': metrics,
-        'design': design,
-        'sentinel_drifts': sentinel_drifts,
-        'config': {
-            'requested_args': common_flags,
-            'effective': effective_by_arm.get('candidate') or {},
-            'baseline_effective': effective_by_arm.get('baseline') or {},
-            'effective_match': eff_match,
-            'diffs': eff_diffs,
-        },
-        'reason': 'Native cross-platform llama-server ABBA screen',
-    }
-    if not eff_match:
-        result['verdict'] = 'blocked'
-        result['reason'] = 'Blocked: effective server config mismatch: ' + ', '.join(d['key'] for d in eff_diffs)
+    result = summarize(design, samples, reports, configs)
+    result['config']['requested_args'] = common_flags
+    result.update(sentinel_drifts=sentinel_drifts, preflight=preflight, same_build=same,
+                  binary_hashes=hashes)
+    if preflight['decision'] == 'unavailable':
+        result['contention']['warnings'].append(preflight['reason'])
 
     (out_dir / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
 
 
 if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     job_path, out_path = map(Path, sys.argv[1:3])
     run(json.loads(job_path.read_text()), out_path)

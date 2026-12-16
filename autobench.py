@@ -22,7 +22,9 @@ import uuid
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
-from autobench_stats import ALL_VALID_VERDICTS, NoiseRegistry, evaluate_samples
+from autobench_stats import ALL_VALID_VERDICTS
+from harness.screen import evaluate_run
+from harness.native_build import prepare_native
 from benchmark_card import save_card, worker_metrics
 from harness.compat import (
     acquire_file_lock,
@@ -34,6 +36,7 @@ from harness.environment import collect_environment as _collect_environment, det
 from harness.history import ProfileHistory
 from harness.lease import (
     LocalLease,
+    check_capacity,
     build_labflow_command,
     detect_labflow,
     query_labflow_recovery,
@@ -788,9 +791,9 @@ def _run_managed(argv, *, stdout=None, stderr=None, env=None, timeout=None, grac
     )
     try:
         rc = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except BaseException:
         terminate_process_tree(proc, grace=grace)
-        raise subprocess.TimeoutExpired(argv, timeout)
+        raise
     if rc != 0:
         raise subprocess.CalledProcessError(rc, argv)
     return rc
@@ -838,6 +841,44 @@ def _build_freeze_contract(job, run_dir):
     contract_path = Path(run_dir) / 'freeze-contract.json'
     write(contract_path, spec)
     return contract_path
+
+
+def _report_cards(run, summary):
+    links = []
+    errors = []
+    try:
+        receipt = run / 'benchmark-metrics.json'
+        card = json.loads(receipt.read_text()) if receipt.exists() else worker_metrics(run, summary)
+        cards = [('Overview', run, card)]
+        if sum(len(section['rows']) for section in card['sections']) > 16:
+            overview = []
+            for index, section in enumerate(card['sections'], 1):
+                rows = section['rows']
+                overview.append(dict(section, rows=rows[-1:]))
+                if len(rows) > 1:
+                    detail = dict(card, sections=[section], sources=['../../' + x for x in card['sources']])
+                    cards.append((section['title'], run / 'cards' / str(index), detail))
+            cards[0] = ('Overview', run, dict(card, sections=overview,
+                description=card['description'] + ' · longest input per metric'))
+        for title, folder, data in cards:
+            try:
+                save_card(folder, data)
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+                errors.append(f'{title}: {exc}')
+            for label, filename in [('PNG', 'benchmark.png'), ('SVG', 'benchmark.svg'),
+                                    ('numeric receipt', 'benchmark-metrics.json')]:
+                path = folder / filename
+                if path.is_file():
+                    links.append(f'[{title} {label}]({path.relative_to(run).as_posix()})')
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        errors.append(str(exc))
+    if errors:
+        summary['report_errors'] = errors
+        write(run / 'summary.json', summary)
+        for error in errors:
+            print(f'Infographic generation failed for {run}: {error}', file=sys.stderr)
+            links.append(f'Infographic generation failed: {error}')
+    return links
 
 
 def run_job(db, state, gpu=None, *, pause_server=False):
@@ -907,6 +948,7 @@ def run_job(db, state, gpu=None, *, pause_server=False):
             model_path = None if pinned_repeat else stage_model(state, job)
             if model_path:
                 job['model_path'] = model_path
+                job['candidate_model_sha256'] = Path(model_path).stem
                 write(run / 'job.json', job)
             arguments = [str(run / 'job.json'), str(run)]
             prep_timeout = profile.get('prepare_timeout_seconds', 3600) or None
@@ -926,7 +968,7 @@ def run_job(db, state, gpu=None, *, pause_server=False):
                     freeze_contract=contract_file,
                     need_vram_mib=profile.get('need_vram_mib'),
                 )
-                outer_timeout = (run_timeout + 90) if run_timeout else None
+                outer_timeout = None  # Labflow times the child separately from queueing and restore.
                 env['AUTOBENCH_LEASE'] = 'labflow'
                 summary['lease'] = {'kind': 'labflow'}
             else:
@@ -956,64 +998,12 @@ def run_job(db, state, gpu=None, *, pause_server=False):
                     )
                     with local_lease:
                         summary['lease']['daily_driver'] = local_lease.daily_driver
+                        check_capacity(profile.get('need_vram_mib'), target_gpu)
                         _run_managed(command, stdout=log, stderr=subprocess.STDOUT,
                                      env=env, timeout=outer_timeout)
             result = json.loads((run / 'result.json').read_text())
-            registry = NoiseRegistry(state / 'noise-registry.json')
-            env_info = summary.get('environment') or {}
-            fp_details = {
-                'platform_kind': env_info.get('platform_kind'),
-                'os_build': env_info.get('os_build'),
-                'driver_version': (env_info.get('gpu') or {}).get('driver_version'),
-                'gpu_name': (env_info.get('gpu') or {}).get('name'),
-                'kernel': env_info.get('kernel'),
-            }
-            host_fp = NoiseRegistry.fingerprint_hash(fp_details)
-            model_sha = (profile.get('baseline') or {}).get('model_sha256') or (profile.get('baseline') or {}).get('sha256') or 'any'
-            if result.get('samples') and not result.get('summary'):
-                ev = evaluate_samples(
-                    result['samples'],
-                    noise_registry=registry,
-                    host_fp=host_fp,
-                    engine=job.get('source', 'unknown'),
-                    model_sha=model_sha,
-                    current_fingerprint=fp_details,
-                    same_build=(release.get('revision') == baseline.get('revision')),
-                    effective_match=(result.get('config') or {}).get('effective_match', True),
-                    contention_invalid=bool((result.get('contention') or {}).get('invalid')),
-                )
-                result['summary'] = ev['summary']
-                result['verdict_block'] = ev['verdict']
-                if 'verdict' not in result:
-                    result['verdict'] = ev['verdict']['overall']
-            if profile.get('calibrate') or (release.get('revision') == baseline.get('revision')):
-                updated_reg = False
-                if bs := result.get('baseline_spread'):
-                    for m_name, m_info in bs.items():
-                        vals = [v for v in m_info.get('samples', []) if isinstance(v, (int, float)) and v > 0]
-                        if len(vals) >= 2:
-                            registry.record_aa_launch_medians(
-                                host_fp, job.get('source', 'unknown'), model_sha, m_name, None, vals,
-                                fingerprint_details=fp_details,
-                            )
-                            updated_reg = True
-                if raw_samples := result.get('samples'):
-                    from collections import defaultdict
-                    by_ml = defaultdict(lambda: defaultdict(list))
-                    for s in raw_samples:
-                        if isinstance(s.get('value'), (int, float)) and s['value'] > 0:
-                            by_ml[(str(s['metric']), s.get('length'))][int(s.get('launch', 1))].append(float(s['value']))
-                    import statistics as _st
-                    for (m_name, m_len), lmap in by_ml.items():
-                        meds = [_st.median(vs) for _, vs in sorted(lmap.items())]
-                        if len(meds) >= 2:
-                            registry.record_aa_launch_medians(
-                                host_fp, job.get('source', 'unknown'), model_sha, m_name, m_len, meds,
-                                fingerprint_details=fp_details,
-                            )
-                            updated_reg = True
-                if updated_reg:
-                    registry.save()
+            evaluate_run(state, job, summary['environment'], result)
+            write(run / 'result.json', result)
             if result['verdict'] not in ALL_VALID_VERDICTS:
                 raise ValueError('Invalid benchmark verdict')
             summary.update(status=result['verdict'], result=result)
@@ -1040,7 +1030,8 @@ def run_job(db, state, gpu=None, *, pause_server=False):
             if reason := result.get('reason'):
                 lines.extend(['', reason])
             for attempt in result.get('attempts', []):
-                lines.extend(['', f'[{attempt} engine log]({attempt}/engine.log)'])
+                if (run / attempt / 'engine.log').is_file():
+                    lines.extend(['', f'[{attempt} engine log]({attempt}/engine.log)'])
             for filename, title in [('probe-checkpoints.json', 'Probe checkpoints'),
                                     ('serving.json', 'Concurrent serving trace'),
                                     ('quality.json', 'Model quality checks'),
@@ -1055,15 +1046,7 @@ def run_job(db, state, gpu=None, *, pause_server=False):
                     cells = [str(values.get(column, '—')).replace('|', r'\|')
                              for column in ('baseline', 'matched', 'tuned')]
                     lines.append('| ' + ' | '.join([metric.replace('|', r'\|'), *cells]) + ' |')
-        try:
-            receipt = run / 'benchmark-metrics.json'
-            metrics = json.loads(receipt.read_text()) if receipt.exists() else worker_metrics(run, summary)
-            save_card(run, metrics)
-            lines.extend(['', '[Benchmark infographic](benchmark.png) · [SVG](benchmark.svg) · [Chart data](benchmark-metrics.json)'])
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-            # The inference verdict and raw receipts survive a reporting failure.
-            lines.extend(['', f'Infographic generation failed: {error}'])
-            print(f'Infographic generation failed for {run}: {error}')
+        lines.extend(['', *_report_cards(run, summary)])
         try:
             recipe = build_canonical_recipe(job_id, summary, run_dir=run)
             write_verdict_bundle(run, recipe, samples=(summary.get('result') or {}).get('samples'))
@@ -1093,6 +1076,9 @@ def run_job(db, state, gpu=None, *, pause_server=False):
                     hist.save()
         except (OSError, ValueError, KeyError, TypeError, HonestyViolationError) as error:
             lines.extend(['', f'Verdict bundle skipped: {error}'])
+            summary.setdefault('report_errors', []).append(str(error))
+            write(run / 'summary.json', summary)
+            print(f'Verdict bundle failed for {run}: {error}', file=sys.stderr)
         (run / 'REPORT.md').write_text('\n'.join(lines) + '\n')
         with db:
             db.execute('UPDATE jobs SET state=?, updated=? WHERE id=?',
@@ -1476,7 +1462,9 @@ def build_canonical_recipe(job_id, summary, run_dir=None):
     c_arm = arms_prov.get('candidate') or {}
     model_sha = baseline.get('model_sha256') or baseline.get('sha256')
     model_file = profile.get('fixture') or profile.get('model_file')
+    candidate_sha = job.get('candidate_model_sha256') or model_sha
 
+    model_release = str(job.get('source', '')).startswith('huggingface.co/')
     subject = {
         'baseline': {
             'engine': {
@@ -1498,7 +1486,7 @@ def build_canonical_recipe(job_id, summary, run_dir=None):
             },
             'model': {
                 'repo': job.get('source') if str(job.get('source', '')).startswith('huggingface.co/') else None,
-                'revision': baseline.get('model_revision') or baseline.get('revision'),
+                'revision': baseline.get('model_revision') or (baseline.get('revision') if model_release else None),
                 'file': model_file,
                 'sha256': model_sha,
             },
@@ -1523,14 +1511,19 @@ def build_canonical_recipe(job_id, summary, run_dir=None):
             },
             'model': {
                 'repo': job.get('source') if str(job.get('source', '')).startswith('huggingface.co/') else None,
-                'revision': release.get('revision'),
+                'revision': release.get('revision') if model_release else baseline.get('model_revision'),
                 'file': job.get('model_path') or model_file,
-                'sha256': model_sha,
+                'sha256': candidate_sha,
             },
         },
         'recipe_matched': build_prov.get('recipe_matched'),
     }
 
+    if model_release:
+        for arm in ('baseline', 'candidate'):
+            engine = subject[arm]['engine']
+            engine.update(name=profile.get('engine_name'), repo=profile.get('engine_repo'),
+                          commit_sha=profile.get('engine_revision'), tag=None)
     res_cfg = result.get('config') or {}
     config_block = {
         'requested_args': res_cfg.get('requested_args') or profile.get('engine_flags') or profile.get('default_engine_flags') or [],
@@ -1584,7 +1577,7 @@ def build_canonical_recipe(job_id, summary, run_dir=None):
         'gpu_layers': profile.get('gpu_layers'),
         'engine_flags': profile.get('engine_flags') or profile.get('default_engine_flags') or [],
         'host': {k: (summary.get('host') or {}).get(k) for k in ('system', 'release', 'machine')},
-        'verdict': summary.get('status'),
+        'verdict': result.get('verdict_block') or summary.get('status'),
         'metrics': result.get('metrics', {}),
         # Canonical Part 5 blocks
         'run': {
@@ -1604,6 +1597,7 @@ def build_canonical_recipe(job_id, summary, run_dir=None):
         'contention': result.get('contention'),
         'summary': result.get('summary') or [],
         'quality': result.get('quality'),
+        'report_errors': summary.get('report_errors', []),
         'lease': summary.get('lease') or {'kind': 'labflow' if _should_use_labflow(profile) else 'local'},
     }
 
@@ -1883,10 +1877,39 @@ def cmd_ab(args, *, state=None, runner=None, lease_factory=None):
         raise SystemExit(f'Model file not found: {model_path}')
 
     out_dir = Path(args.output).expanduser().resolve() if args.output else (
-        (Path(state) if state else _default_paths()[1]) / 'ab' / f'{args.old_ref[:10]}-vs-{args.new_ref[:10]}-{time.time_ns()}'
+        (Path(state) if state else _default_paths()[1]) / 'ab' / f'{digest([args.old_ref, args.new_ref])[:12]}-{time.time_ns()}'
     )
     out_dir.mkdir(parents=True, exist_ok=True)
+    if any(out_dir.iterdir()):
+        raise ValueError('Choose an empty output directory for each comparison')
     state_dir = Path(state) if state else out_dir.parent
+    state_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        return _execute_ab(args, state_dir, model_path, out_dir, runner, lease_factory)
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+        if not (out_dir / 'summary.json').exists():
+            job = {'source': args.repo, 'release': {'label': args.new_ref, 'revision': args.new_ref},
+                   'profile': {'baseline': {'revision': args.old_ref}}}
+            if (out_dir / 'job.json').exists():
+                job = json.loads((out_dir / 'job.json').read_text())
+            failure = dict(job=job, status='failed', error=str(exc) or type(exc).__name__)
+            for path, field in [('preflight.json', 'preflight'), ('lease.json', 'lease'),
+                                ('result.json', 'partial_performance')]:
+                if (out_dir / path).exists():
+                    try:
+                        failure[field] = json.loads((out_dir / path).read_text())
+                    except ValueError:
+                        pass
+            write(out_dir / 'summary.json', failure)
+            links = _report_cards(out_dir, failure)
+            links += [f'[{p.name}]({p.name})' for p in out_dir.glob('*.log')]
+            (out_dir / 'REPORT.md').write_text('\n\n'.join(['# Comparison failed', failure['error'],
+                '[Summary](summary.json)', *links]) + '\n')
+        print(f'Comparison error. Evidence in {out_dir}', file=sys.stderr)
+        raise
+
+
+def _execute_ab(args, state_dir, model_path, out_dir, runner, lease_factory):
     model_sha = _cached_file_sha256(state_dir, model_path)
 
     platform_kind = detect_platform()
@@ -1907,10 +1930,11 @@ def cmd_ab(args, *, state=None, runner=None, lease_factory=None):
     candidate_bin = getattr(args, 'candidate_bin', None)
     if args.adapter:
         adapter_cmd = list(args.adapter)
-    elif baseline_bin:
-        adapter_cmd = [sys.executable, str(pkg_dir / 'adapters' / 'native-llama.py')]
     else:
-        adapter_cmd = [sys.executable, str(pkg_dir / 'adapters' / 'gguf-model.py'), 'run']
+        a, b = prepare_native(out_dir, args.repo, (args.old_ref, args.new_ref),
+                              (baseline_bin, candidate_bin), backend)
+        baseline_bin, candidate_bin = a['path'], b['path']
+        adapter_cmd = [sys.executable, str(pkg_dir / 'adapters' / 'native-llama.py')]
 
     profile = {
         'source': args.repo,
@@ -1924,14 +1948,18 @@ def cmd_ab(args, *, state=None, runner=None, lease_factory=None):
         'context_size': int(args.context_size or suite_def.get('context_size', 131072)),
         'prefill_lengths': suite_def.get('prefill_lengths', [4096, 32768]),
         'context_decode_tokens': int(suite_def.get('context_decode_tokens', 128)),
+        'decode_tokens': int(suite_def.get('context_decode_tokens', 128)),
+        'prefill_repeats': suite_def.get('repeats'),
+        'blocks': getattr(args, 'blocks', 2),
+        'gpu': args.gpu,
         'suites': [args.suite],
         'command': adapter_cmd,
-        'baseline': {'revision': args.old_ref, 'model_sha256': model_sha},
+        'baseline': {'revision': args.old_ref if args.adapter else a['commit_sha'], 'model_sha256': model_sha},
         'workload': f'Standalone A/B ({args.suite})',
     }
     job = {
         'source': args.repo,
-        'release': {'label': args.new_ref[:12], 'revision': args.new_ref},
+        'release': {'label': args.new_ref[:12], 'revision': args.new_ref if args.adapter else b['commit_sha']},
         'profile': profile,
         'model_path': str(model_path),
     }
@@ -1948,6 +1976,9 @@ def cmd_ab(args, *, state=None, runner=None, lease_factory=None):
     env = {k: v for k, v in os.environ.items() if k not in {'GH_TOKEN', 'HF_TOKEN', 'GITHUB_TOKEN'}}
     env['AUTOBENCH_LEASE'] = 'labflow' if args.use_labflow else 'local'
     env['AUTOBENCH_RUN_ID'] = f'ab-{out_dir.name}'
+    if args.gpu is not None and str(args.gpu).isdigit():
+        env.update(ROCR_VISIBLE_DEVICES=str(args.gpu), HIP_VISIBLE_DEVICES=str(args.gpu),
+                   CUDA_VISIBLE_DEVICES=str(args.gpu))
 
     run_fn = runner or _run_managed
     make_lease = lease_factory or _make_local_lease
@@ -1956,58 +1987,36 @@ def cmd_ab(args, *, state=None, runner=None, lease_factory=None):
     with (out_dir / 'worker.log').open('w') as log:
         if args.use_labflow:
             cmd, lease_json = build_labflow_command(
-                run_dir=out_dir, gpu=_gpu_key(args.gpu), adapter_argv=argv, timeout_s=args.timeout
+                run_dir=out_dir, gpu=_gpu_key(args.gpu), adapter_argv=argv, timeout_s=args.timeout,
+                need_vram_mib=getattr(args, 'need_vram_mib', None)
             )
-            run_fn(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, timeout=(args.timeout + 90) if args.timeout else None)
+            run_fn(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, timeout=None)
             if lease_json.is_file():
                 summary['lease']['labflow'] = json.loads(lease_json.read_text())
         else:
             with make_lease(state_dir, _gpu_key(args.gpu), pause_server=bool(args.pause_server)) as lease:
                 summary['lease']['daily_driver'] = lease.daily_driver
+                check_capacity(getattr(args, 'need_vram_mib', None), _gpu_key(args.gpu))
                 run_fn(argv, stdout=log, stderr=subprocess.STDOUT, env=env, timeout=args.timeout)
 
     result = json.loads((out_dir / 'result.json').read_text())
-    registry = NoiseRegistry(state_dir / 'noise-registry.json')
-    env_info = summary['environment']
-    fp_details = {
-        'platform_kind': env_info.get('platform_kind'),
-        'os_build': env_info.get('os_build'),
-        'driver_version': (env_info.get('gpu') or {}).get('driver_version'),
-        'gpu_name': (env_info.get('gpu') or {}).get('name'),
-        'kernel': env_info.get('kernel'),
-    }
-    host_fp = NoiseRegistry.fingerprint_hash(fp_details)
-    if result.get('samples') and not result.get('summary'):
-        ev = evaluate_samples(
-            result['samples'],
-            noise_registry=registry,
-            host_fp=host_fp,
-            engine=args.repo,
-            model_sha=model_sha,
-            current_fingerprint=fp_details,
-            same_build=(args.old_ref == args.new_ref),
-            effective_match=(result.get('config') or {}).get('effective_match', True),
-            contention_invalid=bool((result.get('contention') or {}).get('invalid')),
-        )
-        result['summary'] = ev['summary']
-        result['verdict_block'] = ev['verdict']
-        result.setdefault('verdict', ev['verdict']['overall'])
+    evaluate_run(state_dir, job, summary['environment'], result)
+    write(out_dir / 'result.json', result)
     if result.get('verdict') not in ALL_VALID_VERDICTS:
         raise ValueError('Invalid benchmark verdict')
     summary.update(status=result['verdict'], result=result, elapsed_seconds=round(time.monotonic() - started, 2))
     write(out_dir / 'summary.json', summary)
 
-    job_id = digest([args.repo, args.old_ref, args.new_ref, model_sha])
+    job_id = digest([args.repo, profile['baseline']['revision'], job['release']['revision'], model_sha, args.suite, backend])
     recipe = build_canonical_recipe(job_id, summary, run_dir=out_dir)
-    if result.get('verdict_block'):
-        recipe['verdict'] = result['verdict_block']
+    links = _report_cards(out_dir, summary)
+    recipe['report_errors'] = summary.get('report_errors', [])
     bundle = write_verdict_bundle(out_dir, recipe, samples=result.get('samples'))
-    try:
-        save_card(out_dir, worker_metrics(out_dir, summary))
-    except Exception:
-        pass
-    md_text = bundle['markdown'].read_text()
+    md_text = bundle['markdown'].read_text() + '\n' + '\n\n'.join(links) + '\n'
+    bundle['markdown'].write_text(md_text)
+    (out_dir / 'REPORT.md').write_text(md_text + '\n[Recipe](recipe.json) · [Offline report](report.html)\n')
     print(md_text)
+    print(f'Report saved to {out_dir / "REPORT.md"}')
     return out_dir, recipe
 
 
@@ -2104,6 +2113,8 @@ def main():
     p_ab.add_argument('--backend', default='auto', choices=['auto', 'rocm', 'cuda', 'vulkan', 'metal'])
     p_ab.add_argument('--context-size', type=int, default=None)
     p_ab.add_argument('--gpu', default=None)
+    p_ab.add_argument('--blocks', type=int, choices=range(2, 7), default=2)
+    p_ab.add_argument('--need-vram-mib', type=int, help='Minimum free MiB before display reserve')
     p_ab.add_argument('--output', default=None, help='Output directory for artifacts')
     p_ab.add_argument('--timeout', type=float, default=14400)
     p_ab.add_argument('--pause-server', action='store_true')

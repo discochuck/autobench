@@ -76,6 +76,34 @@ def gguf_tables(ledger):
     return sections
 
 
+def comparison_tables(samples, profile):
+    tables = []
+    for metric in sorted({s['metric'] for s in samples}):
+        cells = {}
+        points = [s for s in samples if s['metric'] == metric]
+        lengths = {s.get('length') for s in points}
+        if None not in lengths and not any(s.get('target_length', s.get('length')) != s.get('length') for s in points):
+            lengths.update(profile.get('prefill_lengths', []))
+        for s in points:
+            by_launch = cells.setdefault((s.get('length'), s['arm']), {})
+            by_launch.setdefault(s['launch'], []).append(s['value'])
+        rows = []
+        for length in sorted(lengths, key=lambda n: n or 0):
+            groups = [cells.get((length, arm), {}) for arm in ('baseline', 'candidate')]
+            vals = [median(median(v) for v in g.values()) if g else None for g in groups]
+            record = row(f'{length:,} tokens' if length else 'Panel', vals,
+                         counts=[sum(map(len, g.values())) for g in groups])
+            record['launch_counts'] = list(map(len, groups))
+            rows.append(record)
+        sources = ', '.join(sorted({s.get('source', 'unspecified') for s in points}))
+        section = table(metric.replace('_', ' ').capitalize(),
+                        f"{points[0].get('unit', '')} · {sources} · median of launch medians · n = observations",
+                        ['Baseline', 'Candidate'], rows, 5 if metric in ('ttft', 'itl_p95') else 2)
+        section['axis'] = 'MEASURED INPUT'
+        tables.append(section)
+    return tables
+
+
 def worker_metrics(directory, summary):
     job = summary['job']
     profile, release = job['profile'], job['release']
@@ -105,7 +133,7 @@ def worker_metrics(directory, summary):
     date = datetime.fromtimestamp((directory / 'summary.json').stat().st_mtime, timezone.utc).date()
     details = [['Run', result.get('reason') or summary.get('error') or summary['status']],
                ['Revisions', f"Baseline {profile['baseline']['revision']}\nCandidate {release['revision']}"]]
-    if from_samples:
+    if from_samples and not result.get('samples'):
         details.append(['Method', 'Input length comes from server usage. Cells show the median of the displayed number of cold samples. Control columns retain execution order.'])
     env_file = directory / 'environment.json'
     if env_file.is_file():
@@ -117,6 +145,16 @@ def worker_metrics(directory, summary):
         models = json.loads((directory / 'models.json').read_text())
         if isinstance(models, dict):
             details.append(['Model files', '\n'.join(f'{k}  {Path(v).name}' for k, v in models.items() if isinstance(v, str))])
+    if result.get('samples') and 'arm' in result['samples'][0]:
+        sections = comparison_tables(result['samples'], profile)
+        if 'Word error rate (%)' in metrics:
+            wer = metrics['Word error rate (%)']
+            sections.append(table('Word error rate', 'Percent · lower is better', ['Baseline', 'Candidate'],
+                                  [row('Transcription', [wer['baseline'], wer['matched']])]))
+        gpu = (summary.get('environment') or {}).get('gpu') or {}
+        details.append(['Environment', f"{gpu.get('name', '?')} · driver {gpu.get('driver_version', '?')} · allocated context {profile.get('context_size', '?')}"])
+        for warning in (result.get('contention') or {}).get('warnings', []):
+            details.append(['Warning', warning])
     return dict(schema_version=1, title=job['source'].split('/')[-1],
                 kicker=f"{host}  /  {date} UTC", description=f"{release['label']}  ·  {profile.get('workload', 'Benchmark attempt')}  ·  {summary['status']}",
                 sections=sections, details=details, sources=sources)
@@ -238,8 +276,8 @@ def save_card(directory, card):
             execute(['rsvg-convert', '--format=png', '--output', str(png)], input=svg.encode(),
                     timeout=60, check=True)
             os.replace(png, directory / png.name)
-        except FileNotFoundError:
-            pass
+        except FileNotFoundError as exc:
+            raise RuntimeError('PNG requires rsvg-convert on PATH. SVG and numeric receipt saved.') from exc
 
 
 if __name__ == '__main__':

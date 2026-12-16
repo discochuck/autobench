@@ -27,6 +27,8 @@ MDE_Z_SUM = Z_975 + Z_80  # ~2.801585
 DEFAULT_DELTAS: dict[str, dict[str, Any]] = {
     'decode': {'delta': 0.03, 'direction': 'higher'},
     'prefill': {'delta': 0.03, 'direction': 'higher'},
+    'startup': {'delta': 0.05, 'direction': 'lower'},
+    'itl_p95': {'delta': 0.05, 'direction': 'lower'},
     'ttft': {'delta': 0.05, 'direction': 'lower'},
     'vram_peak_mib': {'delta': 0.01, 'abs_floor': 128.0, 'direction': 'lower', 'one_sided': True},
     'rtf': {'delta': 0.05, 'direction': 'lower'},

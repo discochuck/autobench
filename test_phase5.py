@@ -84,7 +84,8 @@ class LeaseIntegrationTests(unittest.TestCase):
         self.assertTrue(ok_good)
         self.assertEqual(info['protocol'], 1)
 
-    def test_local_lease_refuses_active_server_and_safely_pauses_and_recovers(self):
+    @patch('harness.lease._check_inference')
+    def test_local_lease_refuses_active_server_and_safely_pauses_and_recovers(self, canary):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / 'state'
             # Port 8080 open -> refuses without --pause-server
@@ -98,7 +99,7 @@ class LeaseIntegrationTests(unittest.TestCase):
             def fake_docker(cmd, timeout=15.0):
                 calls.append(cmd)
                 if cmd[:2] == ['docker', 'inspect']:
-                    return subprocess.CompletedProcess(cmd, 0, 'true\n', '')
+                    return subprocess.CompletedProcess(cmd, 0, 'false' if any(c[1] == 'stop' for c in calls) else 'true', '')
                 return subprocess.CompletedProcess(cmd, 0, '', '')
 
             with LocalLease(
@@ -123,6 +124,7 @@ class LeaseIntegrationTests(unittest.TestCase):
                     pass
             rec = recover_local(state, runner=fake_docker)
             self.assertTrue(rec['recovered'])
+            self.assertEqual(canary.call_count, 2)
             self.assertFalse((state / 'autobench-recovery.json').exists())
 
     def test_e2e_standalone_without_labflow_and_with_fake_labflow_shim(self):

@@ -186,7 +186,9 @@ class CrossPlatformTests(unittest.TestCase):
             base_bin = root / ('llama_base.py' if sys.platform == 'win32' else 'llama_base')
             cand_bin = root / ('llama_cand.py' if sys.platform == 'win32' else 'llama_cand')
             for p in (base_bin, cand_bin):
-                p.write_text(FAKE_LLAMA_SERVER_CODE)
+                revision = ('a' if p == base_bin else 'b') * 40
+                p.write_text(FAKE_LLAMA_SERVER_CODE.replace('args = sys.argv[1:]',
+                    f"if '--version' in sys.argv: print('version: 1234 ({revision})'); sys.exit()\nargs = sys.argv[1:]"))
                 p.chmod(0o755)
             if sys.platform == 'win32':
                 b_cmd = root / 'llama_base.cmd'
@@ -196,7 +198,9 @@ class CrossPlatformTests(unittest.TestCase):
                 base_bin, cand_bin = b_cmd, c_cmd
 
             model = root / 'fake.gguf'
-            model.write_bytes(b'GGUF' + b'\x00' * 128)
+            import struct
+            model.write_bytes(b'GGUF' + struct.pack('<IQQQ', 3, 1, 0, 17) + b'token_embd.weight' +
+                              struct.pack('<IQIQ', 1, 1, 0, 0) + bytes(128))
             out = root / 'run'
             out.mkdir()
             job_file = out / 'job.json'

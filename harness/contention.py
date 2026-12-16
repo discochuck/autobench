@@ -12,6 +12,8 @@ import threading
 import time
 from typing import Any, Callable
 
+from harness.windows_gpu import windows_exe, windows_gpu
+
 MIB = 1024 * 1024
 DISPLAY_RESERVE_MIN_MIB = 1536.0
 HEADLESS_RESERVE_MIB = 512.0
@@ -161,7 +163,7 @@ def count_tdr_events(
     if raw_output is None:
         run = runner or _default_runner
         cmd = [
-            'wevtutil.exe', 'qe', 'System',
+            windows_exe('wevtutil.exe'), 'qe', 'System',
             '/q:*[System[(EventID=4101)]]', '/f:text', '/rd:true', '/c:5',
         ]
         try:
@@ -403,6 +405,10 @@ def evaluate_arm_contention(
 def evaluate_run_contention(per_arm: list[dict[str, Any]]) -> dict[str, Any]:
     """Aggregate per-arm contention records and add cross-arm foreign VRAM drift warnings."""
     warnings: list[str] = []
+    for arm in per_arm:
+        if arm.get('n_samples') == 0 or arm.get('errors'):
+            warnings.append(f"Launch {arm.get('launch')}: incomplete GPU telemetry {arm.get('errors', [])}")
+        warnings.extend(arm.get('invalid_reasons', []))
     if len(per_arm) >= 2:
         vrams = [float(a.get('foreign_vram_max', 0.0)) for a in per_arm]
         drift = max(vrams) - min(vrams)
@@ -476,7 +482,7 @@ class WslContentionSampler:
         "'\\GPU Engine(*)\\Utilization Percentage',"
         "'\\GPU Adapter Memory(*)\\Dedicated Usage');"
         'while ($true) {'
-        '  $procs = @{}; Get-Process | ForEach-Object { $procs[$_.Id] = $_.ProcessName };'
+        '  $procs = @{}; Get-Process | ForEach-Object { $procs[[string]$_.Id] = $_.ProcessName };'
         '  $c = (Get-Counter -Counter $paths -ErrorAction SilentlyContinue).CounterSamples |'
         '       Select-Object Path, CookedValue;'
         '  @{procs=$procs; CounterSamples=$c} | ConvertTo-Json -Compress -Depth 4;'
@@ -494,9 +500,9 @@ class WslContentionSampler:
 
     def start(self) -> None:
         self._proc = self._popen(
-            ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', self.PS_SCRIPT],
+            [windows_exe('powershell.exe'), '-NoProfile', '-NonInteractive', '-Command', self.PS_SCRIPT],
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
         )
         self._thread = threading.Thread(target=self._read_loop, daemon=True)
@@ -514,6 +520,8 @@ class WslContentionSampler:
             try:
                 raw = json.loads(line)
                 procs = {int(k): str(v) for k, v in (raw.get('procs') or {}).items() if str(k).isdigit()}
+                if not raw.get('CounterSamples'):
+                    raise ValueError('No WDDM counters')
                 self.samples.append(parse_wddm_counter_json(json.dumps(raw), pid_names=procs))
             except (ValueError, KeyError, TypeError) as exc:
                 self.errors.append(str(exc))
@@ -535,3 +543,76 @@ class WslContentionSampler:
 
 
 WindowsContentionSampler = WslContentionSampler
+
+
+def device_memory():
+    from harness.environment import detect_platform
+    platform = detect_platform()
+    if platform in ('windows', 'wsl'):
+        if card := windows_gpu():
+            return {'vram_' + k: v for k, v in card.items() if k.endswith('_mib')}
+    if platform == 'darwin':
+        return sample_macos_memory()
+    if platform == 'linux-amd':
+        return sample_linux_sysfs_gpu()
+    return sample_nvidia_smi()
+
+
+class ArmMonitor:
+    """Measure one launch. Keep missing telemetry distinct from idle hardware."""
+
+    def __init__(self):
+        from harness.environment import detect_platform
+        self.platform = detect_platform()
+        self.windows = self.platform in ('windows', 'wsl')
+        self.rows = []
+        self.errors = []
+        self.done = threading.Event()
+        self.sampler = None
+
+    def _poll(self):
+        while not self.done.is_set():
+            try:
+                row = device_memory()
+                if self.platform == 'linux-amd':
+                    foreign = [p for p in sample_linux_fdinfo() if not is_benchmark_process(p['name'])]
+                    if foreign or row:
+                        row.update(foreign_vram_by_process=foreign,
+                                   foreign_dedicated_mib=sum(p['dedicated_mib'] for p in foreign))
+                if row:
+                    self.rows.append(dict(row, time=time.time()))
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                self.errors.append(str(exc))
+            self.done.wait(2)
+
+    def __enter__(self):
+        if self.windows:
+            self.events = set(count_tdr_events())
+            self.sampler = WslContentionSampler()
+            try:
+                self.sampler.start()
+            except OSError as exc:
+                self.errors.append(str(exc))
+        else:
+            self.thread = threading.Thread(target=self._poll, daemon=True)
+            self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.done.set()
+        self.delta = 0
+        if self.windows:
+            self.rows = self.sampler.stop()
+            self.errors.extend(self.sampler.errors)
+            self.delta = len(set(count_tdr_events()) - self.events)
+        else:
+            self.thread.join(timeout=12)
+
+    def report(self, item, drift=0):
+        report = evaluate_arm_contention(self.rows, tdr_events_delta=self.delta, sentinel_drift_pct=drift)
+        report.update(item, n_samples=len(self.rows), errors=self.errors, samples=self.rows)
+        if any(s.get('cpu_speed_limit_pct', 100) is not None and s.get('cpu_speed_limit_pct', 100) < 100
+               for s in self.rows):
+            report['invalid'] = True
+            report['invalid_reasons'].append('macOS reported thermal throttling')
+        return report

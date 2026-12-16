@@ -131,6 +131,7 @@ def collect_environment(
     proc_meminfo: str | None = None,
 ) -> dict[str, Any]:
     """Collect the Part 5 `environment` block. Never raises; missing items become 'unavailable: <reason>'."""
+    from harness.windows_gpu import windows_exe, windows_gpu
     run = runner or _default_runner
     u = uname or platform.uname()
     kind = platform_kind or detect_platform(uname=u)
@@ -205,7 +206,7 @@ def collect_environment(
 
         # GPU + displays via Win32_VideoController
         ps_cmd = [
-            'powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+            windows_exe('powershell.exe') if runner is None else 'powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
             'Get-CimInstance Win32_VideoController | '
             'Select-Object Name,PNPDeviceID,DriverVersion,AdapterRAM,CurrentHorizontalResolution,CurrentVerticalResolution,CurrentRefreshRate | '
             'ConvertTo-Json -Compress',
@@ -214,6 +215,12 @@ def collect_environment(
         if vc_out:
             try:
                 primary, displays = _parse_wsl_video_controllers(vc_out)
+                if runner is None and (card := windows_gpu()):
+                    items = json.loads(vc_out)
+                    primary = next((i for i in (items if isinstance(items, list) else [items])
+                                    if i.get('Name') == card['name']), {'Name': card['name']})
+                    primary['AdapterRAM'] = int(card['total_mib'] * 1048576)
+                    env_block['gpu']['adapter_luid'] = card['luid']
                 env_block['displays'] = displays
                 if primary:
                     env_block['gpu']['name'] = primary.get('Name') or 'unavailable: empty'

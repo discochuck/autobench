@@ -20,7 +20,8 @@ from urllib.request import Request, urlopen
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from autobench import SHA, write
-from benchmark_workloads import judge_gguf_screen
+from harness.screen import measure_screen
+from autobench_stats import reps_for_length
 from harness import bench_prompts
 
 REPO_ROOT = 'https://github.com/Niko1221/Strata'
@@ -328,8 +329,8 @@ def measure_arm(exe_path, model_path, tok, template, InklingDialect, *,
                     prefills = {}
                     for length in prefill_lengths:
                         prompt_ids = exact_prompt_ids(length)
-                        reps = 1 if length > 65536 else (2 if length >= 32768 else 3)
-                        if length < 32768:
+                        warmups, reps = reps_for_length(length)
+                        for _ in range(warmups):
                             call_bgen(prompt_ids, 1)
                         probes = [call_bgen(prompt_ids, context_decode_tokens) for _ in range(reps)]
                         summary_timings = {
@@ -410,14 +411,9 @@ def run(job, output):
         if running:
             subprocess.run(['docker', 'stop', '-t', '120', ROUTER], check=True, timeout=140)
 
-        # Symmetric speed arms first: no retrieval during speed timing.
-        arms = [
-            ('control-before', staging['baseline_exe']),
-            ('candidate', staging['candidate_exe']),
-            ('control-after', staging['baseline_exe']),
-        ]
         rows = []
-        for label, exe_path in arms:
+        def measure(arm, label):
+            exe_path = staging[arm + '_exe']
             row = measure_arm(
                 Path(exe_path), Path(staging['model']), tok, template, InklingDialect,
                 label=label, ctx=ctx, prefill_lengths=prefill_lengths,
@@ -428,8 +424,10 @@ def run(job, output):
             with (output / 'ledger.jsonl').open('a') as ledger:
                 ledger.write(json.dumps(row) + '\n')
             write(output / 'progress.json', {'stage': 'screening', 'last': label, 'completed_runs': len(rows)})
+            return row
 
-        # Run retrieval after all speed arms complete.
+        result = measure_screen(profile, measure)
+        write(output / 'performance.json', result)
         quality = {}
         for role, exe_path in [('baseline', staging['baseline_exe']), *([] if same_build else [('candidate', staging['candidate_exe'])])]:
             q_row = measure_arm(
@@ -439,38 +437,10 @@ def run(job, output):
                 run_retrieval=True, arm_dir=output / f'quality-{role}', extra_args=extra_args,
             )
             quality[role] = {'status': 'not_measured', 'retrieval': q_row['retrieval']}
-        before, candidate, after = rows
         write(output / 'quality.json', quality)
 
-        measured = [
-            ('Decode (tok/s)', lambda row: row['c1_decode']),
-            ('TTFT (s)', lambda row: row['ttft_short_s']),
-            ('Startup (s)', lambda row: row['startup_s']),
-            ('GPU peak (MiB)', lambda row: row['memory']['gpu_peak_used_mib']),
-            *[(f'{length // 1024}K prefill (tok/s)',
-               lambda row, k=str(length): row['prefills'][k]['timings']['prompt_per_second'])
-              for length in prefill_lengths],
-            *[(f'{length // 1024}K decode (tok/s)',
-               lambda row, k=str(length): row['prefills'][k]['timings']['predicted_per_second'])
-              for length in prefill_lengths
-              if all('predicted_per_second' in r['prefills'][str(length)]['timings'] for r in rows)],
-        ]
-        metrics = {
-            name: {'baseline': round((fn(before) + fn(after)) / 2, 3), 'matched': round(fn(candidate), 3)}
-            for name, fn in measured
-        }
-        verdict, reason, verdict_details = judge_gguf_screen(
-            before, candidate, after, prefill_lengths,
-            same_build=same_build, quality=quality, context_size=ctx,
-        )
-        write(output / 'result.json', {
-            'verdict': verdict,
-            'metrics': metrics,
-            'quality': quality,
-            'reason': reason,
-            'verdict_details': verdict_details,
-            'attempts': [label for label, _ in arms],
-        })
+        result.update(quality=quality, same_build=same_build)
+        write(output / 'result.json', result)
     finally:
         try:
             if running:

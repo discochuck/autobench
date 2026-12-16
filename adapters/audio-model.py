@@ -10,7 +10,8 @@ import sys
 import time
 import wave
 
-from benchmark_workloads import judge_audio_screen, word_error_rate
+from benchmark_workloads import word_error_rate
+from harness.screen import schedule, summarize
 
 SENTENCE = 'The quick brown fox jumps over the lazy dog.'
 
@@ -77,59 +78,31 @@ def run(job, output):
     os.environ['TORCH_FORCE_WEIGHTS_ONLY_LOAD'] = '1'
     paths = json.loads((output / 'snapshots.json').read_text())
     profile = job['profile']
-    evidence = []
-    for index, label in enumerate(('baseline', 'candidate', 'baseline')):
-        if profile['audio_task'] == 'synthesis':
-            raise ValueError('Synthesis audio benchmarks are not configured in this adapter')
-        result = transcribe(paths[label], Path(profile['fixture']))
-            if transcript := profile.get('reference_transcript'):
-                reference = Path(transcript).read_text()
-                for row in result['samples']:
-                    row['word_error_rate'] = word_error_rate(reference, row['transcript'])
-        evidence.append({'label': label, **result})
+    if profile['audio_task'] != 'transcription':
+        raise ValueError('Only transcription is configured in this adapter')
+    design = schedule(profile)
+    evidence, samples = [], []
+    reference = Path(profile['reference_transcript']).read_text() if profile.get('reference_transcript') else None
+    wers = {'baseline': [], 'candidate': []}
+    for item in design['schedule']:
+        arm = item['arm']
+        result = transcribe(paths[arm], Path(profile['fixture']))
+        for rep, row in enumerate(result['samples'], 1):
+            if reference is not None:
+                row['word_error_rate'] = word_error_rate(reference, row['transcript'])
+                wers[arm].append(row['word_error_rate'])
+            samples.append(dict(item, rep=rep, metric='rtf', length=None, unit='RTF',
+                                value=row['rtf'], source='wall_clock'))
+        evidence.append(dict(item, **result))
         (output / 'audio-samples.json').write_text(json.dumps(evidence, indent=2) + '\n')
         gc.collect()
-    controls = evidence[0]['samples'] + evidence[2]['samples']
-    matched = evidence[1]['samples']
-    metrics = {'Real-time factor': {'baseline': statistics.median(row['rtf'] for row in controls),
-                                    'matched': statistics.median(row['rtf'] for row in matched)}}
-    if profile['audio_task'] == 'synthesis':
-        metrics['First audio (s)'] = {'baseline': statistics.median(row['first_audio_seconds'] for row in controls),
-                                     'matched': statistics.median(row['first_audio_seconds'] for row in matched)}
-    before_wer = candidate_wer = after_wer = None
-    if all('word_error_rate' in row for row in controls + matched):
-        before_wer = statistics.median(row['word_error_rate'] for row in evidence[0]['samples'])
-        candidate_wer = statistics.median(row['word_error_rate'] for row in evidence[1]['samples'])
-        after_wer = statistics.median(row['word_error_rate'] for row in evidence[2]['samples'])
-        metrics['Word error rate (%)'] = {
-            'baseline': 100 * statistics.median(row['word_error_rate'] for row in controls),
-            'matched': 100 * candidate_wer,
-        }
-    quality = None
-    if grader := profile.get('asr_grader'):
-        quality = {}
-        for index in range(len(evidence)):
-            audio_files = sorted((output / f'audio-{index}').glob('sample-*.wav'))
-            report = output / f'asr-grade-{index}.json'
-            subprocess.run([grader['python'], __file__, 'grade-synthesis', grader['model'],
-                            str(report), *map(str, audio_files)], check=True, timeout=180)
-            quality[evidence[index]['label'] + '-' + str(index)] = json.loads(report.read_text())
-        groups = list(quality.values())
-        before_wer = statistics.median(row['word_error_rate'] for row in groups[0])
-        candidate_wer = statistics.median(row['word_error_rate'] for row in groups[1])
-        after_wer = statistics.median(row['word_error_rate'] for row in groups[2])
-        metrics['ASR word error rate (%)'] = {
-            'baseline': 100 * statistics.median(row['word_error_rate'] for row in groups[0] + groups[2]),
-            'matched': 100 * candidate_wer,
-        }
-    same_revision = job['release']['revision'] == profile['baseline']['revision']
-    verdict, reason, verdict_details = judge_audio_screen(
-        evidence[0]['samples'], evidence[1]['samples'], evidence[2]['samples'],
-        same_revision=same_revision, audio_task=profile['audio_task'],
-        before_wer=before_wer, candidate_wer=candidate_wer, after_wer=after_wer,
-    )
-    receipt = {'verdict': verdict, 'metrics': metrics, 'asr_intelligibility': quality,
-               'reason': reason, 'verdict_details': verdict_details}
+    receipt = summarize(design, samples, [], [])
+    if reference is not None:
+        medians = {arm: statistics.median(values) for arm, values in wers.items()}
+        receipt['quality'] = {'wer': medians}
+        receipt['quality_regressed'] = medians['candidate'] - medians['baseline'] > 0.02
+        receipt['metrics']['Word error rate (%)'] = {
+            'baseline': 100 * medians['baseline'], 'matched': 100 * medians['candidate']}
     (output / 'result.json').write_text(json.dumps(receipt, indent=2) + '\n')
 
 

@@ -61,7 +61,7 @@ def _headline(recipe: dict[str, Any]) -> tuple[str, str]:
     if cfg.get('effective_match') is False or v_str == 'blocked':
         return 'BLOCKED (CONFIG MISMATCH)', RED
     if v_str == 'invalid' or (recipe.get('contention') or {}).get('invalid'):
-        return 'INVALID (CONTENTION)', RED
+        return ('INVALID (CONTENTION)' if (recipe.get('contention') or {}).get('invalid') else 'INVALID'), RED
     if v_str in ('slower', 'regressed'):
         return 'SLOWER', RED
     if v_str in ('faster', 'improved'):
@@ -421,6 +421,8 @@ def render_verdict_markdown(recipe: dict[str, Any]) -> str:
         f'- GPU: `{gpu.get("name", "?")}` · Driver: `{gpu.get("driver_version", "?")}` · Display GPU: `{gpu.get("is_display")}` · TDR delay: `{env.get("tdr_delay_s")}`',
         f'- Allocated ctx: `{recipe.get("context_size")}` · Effective config match: `{cfg.get("effective_match")}` · Lease: `{(recipe.get("lease") or {}).get("kind", "local")}`',
     ])
+    for error in recipe.get('report_errors', []):
+        lines.append(f'- Report error: {error}')
     for w in cont.get('warnings') or []:
         lines.append(f'- Contention warning: {w}')
 

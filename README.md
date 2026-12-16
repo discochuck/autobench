@@ -11,7 +11,7 @@ Autobench watches GitHub releases and Hugging Face repos, builds matched baselin
 
 ## Supported Engines, Backends & Execution Modes
 
-| Component | Supported Out of the Box |
+| Component | Target configurations and integrations |
 | --- | --- |
 | **Platforms** | **Linux**, **WSL2**, **macOS** (Apple Silicon Metal), and **Windows** (native CUDA/Vulkan/HIP or Docker) — pure Python 3.11+ stdlib |
 | **Engines** | `llama.cpp` (Docker or **Docker-free native** `adapters/native-llama.py`), `prismml-eng/llama.cpp`, `opensensenova/llama.cpp`, `ikawrakow/ik_llama.cpp`, `Strata`, `RustingStrata`, `Project Maya`, plus OpenAI-compatible `/v1/chat/completions` endpoints (`adapters/openai-http.py`) |
@@ -43,13 +43,24 @@ autobench profiles
 autobench calibrate llama.cpp --blocks 2
 ```
 
+## Standalone release checks
+
+Use two trusted Git refs. Source builds require Git, CMake, a C++ compiler and the selected backend SDK. Autobench checks out the resolved commits, builds the same target with common flags and checks each executable's reported commit and SHA-256 before measuring. To skip builds, provide both binary paths as above. Full 40-character refs allow offline identification. Prebuilt flags remain unverified. Each attempt needs a fresh output directory.
+
+```sh
+autobench ab OLD OLD --model model.gguf --backend rocm --blocks 4
+autobench ab OLD NEW --model model.gguf --backend rocm --blocks 4
+```
+
+Replace OLD and NEW with your refs. Run the same-build A/A first to record launch noise in the same state directory. Use an explicit backend when auto-detection is ambiguous, particularly on WSL. A speed screen alone leaves output quality unknown.
+
 ## Context and Timing Method
 
-1. **Allocated vs populated context:** Every run pins `--ctx-size` (allocated window, e.g. 131,072) and measures exact populated prompt lengths verified from server `prompt_n` with `cache_prompt = false` and `cache_n == 0`. Both numbers are reported on every chart and table.
-2. **Server vs client timings:** Prefill (`prompt_per_second`) and decode (`predicted_per_second`) come from engine timings with `ignore_eos = true` and fixed `n_predict` (default 128 tokens at depth). Client wall clock measures per-length `TTFT_L` (first streamed token) and inter-token latency (`itl_p50_s`, `itl_p95_s`).
-3. **Replication and warmup:** The unit of replication is a **server launch**, arranged in counterbalanced **ABBA blocks** (`k = 2` screen, auto-escalating up to `k = 6` when inconclusive). Every length gets 1 discarded warmup probe, then `r = 3` repeats up to 32K and `r = 2` at 64K–128K.
-4. **Statistical verdict & MDE:** Launch medians are paired per block as log-ratios. Launch noise `sigma` comes from the per-(host, engine, model, metric, length) A/A noise registry (`autobench calibrate`), inflated by `max(1, sigma_run / sigma_registry)`. Without a fresh registry entry, verdicts cap at `inconclusive (uncalibrated)`. Three-way TOST verdicts (`faster`, `slower`, `no_change`, `inconclusive`, `invalid`, `blocked`) use `alpha = 0.05`, `power = 0.80`, practical thresholds (`decode/prefill = 3%`, `ttft = 5%`, `vram = max(1%, 128 MiB)`), Holm–Bonferroni on secondary metrics, and always publish the **Minimum Detectable Effect (MDE)**.
-5. **Single-GPU display contention:** Preflight enforces `free_vram >= model + KV(ctx) + reserve` (`max(1.5 GiB, 1.5 * foreign_peak)` on display GPUs, `512 MiB` headless). Arms are invalidated on any Windows TDR EventID 4101, WDDM shared-memory demotion > 64 MiB, foreign 3D utilization p95 > 5%, power-plan change, or within-arm sentinel drift > 2 sigma.
+1. The native speed-128k suite allocates 131072 tokens and measures 4096 through 130048 populated tokens. Each input gets a discarded warmup and three repeats with 64 generated tokens. The server must confirm prompt length, zero cached tokens and complete decode. Other adapters can have shorter panels. Compare measured lengths and keep gaps visible.
+2. Prefill and decode throughput come from server timings. TTFT and streaming intervals use the client clock. A server launch is the replication unit. Two paired blocks give ABBA with the default seed. Use `--blocks 4` or `--blocks 6` for more evidence. Repeats within a launch contribute to its median.
+3. A/A and A/B use the same verdict path. Missing calibration limits performance conclusions. Review effective configuration, confidence intervals, minimum detectable effect, quality evidence and contention before upgrading.
+4. On the primary display GPU, native preflight estimates weights plus KV and reserve where memory counters are available. Pass `--need-vram-mib N` to require a verified minimum plus display reserve. Missing automatic telemetry produces a warning. Available signals vary by OS. Windows and WSL use dedicated memory counters, with the largest dedicated adapter first. Shared memory, resets, competing graphics use and sentinel drift can invalidate a run when measured. No probe guarantees protection from a driver reset.
+5. Standalone mode refuses a detected active server. For a compatible Docker router set `AUTOBENCH_ROUTER_CONTAINER`, optionally `AUTOBENCH_ROUTER_URL` (default http://127.0.0.1:8080) and `AUTOBENCH_ROUTER_MODEL`, then use `--pause-server`. Restore verifies health and a completion. Run `autobench recover` after interruption using the same state and router settings. With `--use-labflow`, configure the router or service hooks in Labflow first. Use one queue or shared state directory per GPU.
 
 ## Core Commands
 
@@ -83,7 +94,7 @@ autobench cancel / retry / enqueue / gc / validate / install-systemd
 
 ## Artifacts & Reporting
 
-Every run writes:
+Completed comparisons produce the following artifacts. Install `rsvg-convert` for PNG export. A renderer error is recorded alongside any available SVG and numeric receipt. Failed standalone attempts keep a summary and report with available logs.
 - `recipe.json` (canonical Part-5 JSON, schema v2 — source of truth)
 - `VERDICT.md` + `verdict.svg` (paste-ready GitHub issue/PR verdict with CIs, MDE, environment, and contention)
 - `report.html` (single-file zero-JS, zero-CDN interactive drill-down)
