@@ -13,7 +13,7 @@ def schedule(profile):
     if os.environ.get('AUTOBENCH_LEASE') == 'labflow':
         from harness.lease import detect_daily_driver
         router = profile.get('router_container') or os.environ.get('AUTOBENCH_ROUTER_CONTAINER')
-        driver = detect_daily_driver(router_container=router)
+        driver = detect_daily_driver(router_container=router, labflow_admitted=True)
         if driver['detected']:
             raise RuntimeError(f"Server still active after Labflow admission: {driver['identity']}")
     return abba_design(blocks=int(profile.get('blocks', 2)), seed=profile.get('randomization_seed', 42))

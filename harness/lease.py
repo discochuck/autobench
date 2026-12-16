@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import http.client
 import json
 import os
 from pathlib import Path
@@ -86,11 +87,33 @@ def query_labflow_recovery(
         return False
 
 
+def _idle_labflow_gateway() -> bool:
+    """An idle gateway queues model loads behind the current Labflow job."""
+    conn = http.client.HTTPConnection('127.0.0.1', 8080, timeout=1)
+    try:
+        conn.request('GET', '/health')
+        response = conn.getresponse()
+        if response.status != 200:
+            return False
+        data = json.loads(response.read(8192))
+        return (isinstance(data, dict) and data.get('status') == 'ok'
+                and data.get('router') is True and data.get('labflow_guarded') is True
+                and data.get('backend_running') is False
+                and data.get('active_model', True) is None
+                and data.get('starting_model', True) is None
+                and data.get('in_flight') == 0)
+    except (OSError, http.client.HTTPException, ValueError):
+        return False
+    finally:
+        conn.close()
+
+
 def detect_daily_driver(
     *,
     router_container: str | None = None,
     runner: Runner | None = None,
     port_probe: Callable[[int], bool] | None = None,
+    labflow_admitted: bool = False,
 ) -> dict[str, Any]:
     """Detect whether a daily-driver local LLM server is currently active."""
     run = runner or _default_runner
@@ -110,6 +133,8 @@ def detect_daily_driver(
 
     for port, label in KNOWN_LLM_PORTS:
         if check_port(port):
+            if labflow_admitted and port == 8080 and _idle_labflow_gateway():
+                continue
             return {
                 'detected': True,
                 'kind': 'port',

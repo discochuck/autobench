@@ -44,6 +44,26 @@ class ReleasePathTests(unittest.TestCase):
             self.assertEqual(result['verdict'], 'invalid')
             self.assertEqual((state / 'noise-registry.json').read_bytes(), registry)
 
+    def test_only_idle_guarded_gateway_is_allowed_after_admission(self):
+        from harness.lease import detect_daily_driver
+        idle = dict(status='ok', router=True, labflow_guarded=True, backend_running=False,
+                    active_model=None, starting_model=None, in_flight=0)
+        with patch('harness.lease.http.client.HTTPConnection') as client:
+            response = client.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = json.dumps(idle).encode()
+            def detected(admitted=True, ports=(8080,)):
+                return detect_daily_driver(port_probe=ports.__contains__, labflow_admitted=admitted)['detected']
+            self.assertFalse(detected())
+            self.assertTrue(detected(False))
+            self.assertTrue(detected(ports=(8080, 11434)))
+            for change in [dict(backend_running=True), dict(starting_model='qwen'),
+                           dict(in_flight=1), dict(labflow_guarded=False)]:
+                response.read.return_value = json.dumps(idle | change).encode()
+                self.assertTrue(detected())
+            response.read.side_effect = TimeoutError()
+            self.assertTrue(detected())
+
     def test_unmanaged_live_server_blocks_labflow_screen(self):
         with patch.dict(os.environ, AUTOBENCH_LEASE='labflow'), patch(
                 'harness.lease.detect_daily_driver', return_value=dict(detected=True, identity='router')):
