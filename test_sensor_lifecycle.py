@@ -272,6 +272,28 @@ class OllamaTests(unittest.TestCase):
             run.assert_not_called()
             popen.assert_not_called()
 
+    def test_ollama_prompts_match_across_arms_and_vary_between_samples(self):
+        staging = {'baseline_image': 'local', 'candidate_image': 'local'}
+        watch = Mock()
+        watch.samples = []
+        watch.summary.return_value = {'gpu_peak_used_mib': 0}
+        arms = []
+        for target, label in [('baseline', 'control-before'), ('candidate', 'candidate'),
+                              ('baseline', 'control-after')]:
+            with patch.object(ollama, '_watched_command', return_value=b'a' * 64), \
+                 patch.object(ollama, '_wait_for_gpu_load'), \
+                 patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')), \
+                 patch.object(ollama, '_http_json', return_value={}) as http:
+                ollama._measure_arm(staging, target, self.root / 'model', 16384,
+                                    [4096, 8192], 8, watch, label, self.root)
+            arms.append([call.args[2]['prompt'] for call in http.call_args_list
+                         if call.args[1] == '/api/generate'])
+        self.assertEqual(arms[0], arms[1])
+        self.assertEqual(arms[0], arms[2])
+        # Warmup, four short samples and two prefills must diverge early.
+        self.assertEqual(len(arms[0]), 7)
+        self.assertEqual(len({prompt[:12] for prompt in arms[0]}), 7)
+
     def test_native_docker_cleanup_requires_successful_launch_and_uses_id(self):
         watch = Mock()
         container_id = 'a' * 64

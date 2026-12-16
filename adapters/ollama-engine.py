@@ -358,10 +358,11 @@ def _measure_arm(staging: dict, target_key: str, fixture: Path, ctx: int, prefil
         }, timeout=180)
         _wait_for_gpu_load(watch, mem_start, idle_mib, log_path)
 
+        # Each arm starts a fresh server. Vary prefixes within an arm only.
         short_ttfts, short_decs = [], []
         for idx in range(1, 5):
             r = request('/api/generate', {
-                'model': 'bench-model', 'prompt': 'Reply with one word: ready', 'stream': False,
+                'model': 'bench-model', 'prompt': f'[sample-{idx}] Reply with one word: ready', 'stream': False,
                 'options': {'num_predict': 32, 'temperature': 0, 'seed': 42, 'num_ctx': ctx},
             }, timeout=180)
             pe_ns = r.get('prompt_eval_duration') or 1
@@ -376,7 +377,7 @@ def _measure_arm(staging: dict, target_key: str, fixture: Path, ctx: int, prefil
         prefills = {}
         base_text = 'The quick brown fox jumps over the lazy dog. ' * 20000
         for length in prefill_lengths:
-            prompt = base_text[:length * 4] + '\nAnswer with one word: OK'
+            prompt = f'[cold-{length}] ' + base_text[:int(length * 4.45)] + '\nAnswer with one word: OK'
             r = request('/api/generate', {
                 'model': 'bench-model', 'prompt': prompt, 'stream': False,
                 'options': {'num_predict': decode_tokens, 'temperature': 0, 'seed': 42, 'num_ctx': ctx},
