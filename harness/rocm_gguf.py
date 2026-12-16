@@ -1,5 +1,7 @@
 """Bounded, serialized hill-climb with raw evidence, HIP watchdog, and restoration."""
+import contextlib
 import datetime
+import http.client
 import importlib.util
 import hashlib
 import json
@@ -12,6 +14,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
 from . import bench_prompts as _bench_prompts
@@ -83,11 +87,85 @@ def power():
         return 'unavailable: powercfg failed'
 
 
+def job_labels():
+    job = os.environ.get('LABFLOW_JOB')
+    return ['--label', 'labflow.job=' + job, '--label', 'autobench.labflow-job=' + job] if job else []
+
+
+def sensor_command(name, image, path, flags):
+    return ['docker', 'run', '--pull', 'never', '--rm', '--init', '-i', '--name', name,
+            '--network', 'none', *job_labels(), *flags,
+            '--entrypoint', 'python3', image, '-u', path, '--heartbeat']
+
+
+def single_gpu(gpu=None):
+    val = '' if gpu is None else str(gpu).strip()
+    if val in ('', 'default'):
+        masks = {os.environ[key].strip() for key in GPU_KEYS if key in os.environ}
+        if not masks:
+            return 'default'
+        if len(masks) != 1:
+            raise ValueError('Conflicting GPU visibility settings')
+        val = masks.pop()
+    if not val.isascii() or not val.isdigit():
+        raise ValueError(f'Unsupported GPU selection for single-GPU ROCm container: {val!r}')
+    return val
+
+
+GPU_KEYS = ('ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES')
+
+
+def gpu_env_flags(gpu=None):
+    val = single_gpu(gpu)
+    if val == 'default':
+        return []
+    return [arg for key in GPU_KEYS for arg in ('-e', f'{key}={val}')]
+
+
+def rocm_sensor_command(name, image, output, *, native_linux=False, gpu=None):
+    devices = (['--device', '/dev/kfd', '--device', '/dev/dri', '--group-add', 'video', *gpu_env_flags(gpu)]
+               if native_linux else ['--device', '/dev/dxg', '-e', 'HSA_ENABLE_DXG_DETECTION=1',
+                                     '-v', '/usr/lib/wsl/lib/libdxcore.so:/usr/lib/libdxcore.so:ro'])
+    return sensor_command(name, image, f'/models/{output.name}/memprobe.py', [
+        '--memory', '2g', '--memory-swap', '2g', *devices, '-v', f'{output}:/models/{output.name}:ro',
+    ])
+
+
+def spawn_sensor(cmd, output):
+    with (output / 'sensor.stderr').open('w') as stderr:
+        return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True)
+
+
+def stop_sensor(process, watch):
+    if watch:
+        watch.done.set()
+    if process is None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+    if watch:
+        watch.reader.join(timeout=2)
+    if process.stdin is not None:
+        try:
+            process.stdin.close()
+        except BrokenPipeError:
+            pass
+    process.stdout.close()
+
+
 class Watch:
+    startup_timeout = 15
+    sample_timeout = 10
+
     def __init__(self, process):
         self.process, self.last, self.error = process, None, None
         self.lock = threading.Lock()
         self.responses = set()
+        self.sockets = set()
         self.samples = []
         self.done = threading.Event()
         self.reader = threading.Thread(target=self.read, daemon=True)
@@ -101,19 +179,33 @@ class Watch:
                 self.error = reason
                 log('WATCHDOG', reason)
             responses = list(self.responses)
+            sockets = list(self.sockets)
         for response in responses:
             try:
                 response.fp.raw._sock.shutdown(socket.SHUT_RDWR)
             except (AttributeError, OSError):
                 pass
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except (AttributeError, OSError):
+                pass
+
+    def parse_sample(self, line):
+        return json.loads(line)
 
     def read(self):
         try:
             for line in self.process.stdout:
-                row = json.loads(line)
-                self.last = time.monotonic()
+                row = self.parse_sample(line)
+                if row is None:
+                    continue
+                if self.process.stdin is not None:
+                    self.process.stdin.write('\n')
+                    self.process.stdin.flush()
                 with self.lock:
                     self.samples.append(row)
+                    self.last = time.monotonic()
                 with (ROOT / 'memory.jsonl').open('a') as f:
                     f.write(json.dumps(row) + '\n')
                 if row['gpu_free'] < 128*MIB:
@@ -123,15 +215,20 @@ class Watch:
             if not self.done.is_set():
                 self.trip('Memory probe exited unexpectedly')
         except Exception as e:
-            self.trip('Memory probe failure: ' + repr(e))
+            if not self.done.is_set():
+                self.trip('Memory probe failure: ' + repr(e))
 
     def check_stale(self):
         started = time.monotonic()
         while not self.done.wait(1):
-            if time.monotonic() - (self.last or started) > 10:
-                self.trip('Memory probe stale for more than 10 seconds')
+            grace = self.startup_timeout if self.last is None else self.sample_timeout
+            if time.monotonic() - (self.last or started) > grace:
+                self.trip(f'Memory probe stale for more than {grace} seconds')
+                return
 
     def check(self):
+        if self.last is not None and time.monotonic() - self.last > self.sample_timeout:
+            self.trip(f'Memory probe stale for more than {self.sample_timeout} seconds')
         if self.error:
             raise RuntimeError(self.error)
         if self.last is None:
@@ -139,7 +236,7 @@ class Watch:
 
     def summary(self, start):
         with self.lock:
-            rows = self.samples[start:]
+            rows = self.samples[start:] or self.samples[-1:]
         if not rows:
             raise RuntimeError('Missing memory samples for run')
         return {'samples':len(rows), 'gpu_peak_used_mib':max((r['gpu_total']-r['gpu_free'])/MIB for r in rows),
@@ -148,33 +245,61 @@ class Watch:
                 'full_benchmark_headroom_passed':all(r['gpu_free'] >= 256*MIB for r in rows)}
 
 
+@contextlib.contextmanager
+def open_watched_request(watch, url, data, headers, timeout=1800):
+    watch.check()
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+    path = (parsed.path or '/') + (f'?{parsed.query}' if parsed.query else '')
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == 'https' else http.client.HTTPConnection
+    conn = conn_cls(host, port, timeout=min(timeout, 15))
+    sock = None
+    try:
+        conn.connect()
+        sock = conn.sock
+        sock.settimeout(timeout)
+        with watch.lock:
+            if watch.error:
+                raise RuntimeError(watch.error)
+            watch.sockets.add(sock)
+        conn.request('POST', path, body=data, headers=headers)
+        response = conn.getresponse()
+        if response.status >= 400:
+            raise urllib.error.HTTPError(url, response.status, response.reason, response.headers, None)
+        watch.check()
+        yield response
+    except (OSError, http.client.HTTPException):
+        if watch.error:
+            raise RuntimeError(watch.error)
+        raise
+    finally:
+        if sock is not None:
+            with watch.lock:
+                watch.sockets.discard(sock)
+        conn.close()
+
+
 def streaming(tokens, count, watch, *, ignore_eos=False):
     watch.check()
     payload = dict(prompt=tokens, n_predict=count, temperature=0, seed=42,
                    stream=True, cache_prompt=False, ignore_eos=ignore_eos,
                    top_k=20, top_p=.95, min_p=0)
-    req = urllib.request.Request(BASE + '/completion', data=json.dumps(payload).encode(),
-                                 headers={'Content-Type':'application/json'})
     start, first, pieces, last = time.monotonic(), None, [], {}
-    with urllib.request.urlopen(req, timeout=1800) as response:
-        with watch.lock:
-            watch.responses.add(response)
-        try:
-            for line in response:
-                watch.check()
-                if not line.startswith(b'data:'):
-                    continue
-                event = json.loads(line[5:])
-                if 'error' in event:
-                    raise RuntimeError(str(event['error']))
-                if event.get('content'):
-                    first = first or time.monotonic()
-                    pieces.append(event['content'])
-                if event.get('stop'):
-                    last = event
-        finally:
-            with watch.lock:
-                watch.responses.discard(response)
+    with open_watched_request(watch, BASE + '/completion', json.dumps(payload).encode(),
+                              {'Content-Type': 'application/json'}, timeout=1800) as response:
+        for line in response:
+            watch.check()
+            if not line.startswith(b'data:'):
+                continue
+            event = json.loads(line[5:])
+            if 'error' in event:
+                raise RuntimeError(str(event['error']))
+            if event.get('content'):
+                first = first or time.monotonic()
+                pieces.append(event['content'])
+            if event.get('stop'):
+                last = event
     watch.check()
     text, timings = ''.join(pieces), last.get('timings', {})
     if not last or not timings.get('predicted_n') or first is None:
@@ -208,7 +333,7 @@ class Experiment:
         h, c = self.before['HostConfig'], self.before['Config']
         cmd = ['docker','run','-d','--name',name,'--memory',str(h['Memory']),
                '--memory-swap',str(h['MemorySwap']),'--shm-size',str(h['ShmSize']),
-               '--log-opt','max-size=10m','--log-opt','max-file=3']
+               '--log-opt','max-size=10m','--log-opt','max-file=3', *job_labels()]
         for d in h['Devices']:
             cmd += ['--device',d['PathOnHost']+':'+d['PathInContainer']+':'+d['CgroupPermissions']]
         for mount in self.before['Mounts']:
@@ -223,17 +348,30 @@ class Experiment:
         command(*cmd)
 
     def start_sensor(self):
-        self.create(AUX, ['infinity'], '/bin/sleep')
-        path='/models/'+str(ROOT.relative_to(MODEL_ROOT))+'/memprobe.py'
-        self.probe = subprocess.Popen(['docker','exec',AUX,'python3','-u',path],
-                                      stdout=subprocess.PIPE, stderr=(ROOT/'sensor.stderr').open('w'), text=True)
+        path = '/models/' + str(ROOT.relative_to(MODEL_ROOT)) + '/memprobe.py'
+        cmd = self.sensor_command(path)
+        self.probe = spawn_sensor(cmd, ROOT)
         self.watch = Watch(self.probe)
-        deadline=time.monotonic()+10
-        while self.watch.last is None and time.monotonic()<deadline:
+        deadline = time.monotonic() + 15
+        while self.watch.last is None and time.monotonic() < deadline:
             if self.watch.error:
                 raise RuntimeError(self.watch.error)
             time.sleep(.1)
         self.watch.check()
+
+    def sensor_command(self, path):
+        h, c = self.before['HostConfig'], self.before['Config']
+        cmd = ['--memory', str(h['Memory']), '--memory-swap', str(h['MemorySwap']),
+               '--shm-size', str(h['ShmSize'])]
+        for d in h['Devices']:
+            cmd += ['--device', d['PathOnHost'] + ':' + d['PathInContainer'] + ':' + d['CgroupPermissions']]
+        for mount in self.before['Mounts']:
+            if mount['Type'] != 'bind':
+                raise RuntimeError('Unexpected mount type')
+            cmd += ['--mount', f"type=bind,src={mount['Source']},dst={mount['Destination']}" + (',readonly' if not mount['RW'] else '')]
+        for env in c['Env']:
+            cmd += ['-e', env]
+        return sensor_command(AUX, self.image, path, cmd)
 
     def stop_candidate(self):
         if self.current is None:
@@ -375,13 +513,7 @@ class Experiment:
         try:
             self.stop_candidate()
         finally:
-            if self.watch:self.watch.done.set()
-            if hasattr(self,'probe'):
-                self.probe.terminate()
-                try:self.probe.wait(timeout=5)
-                except subprocess.TimeoutExpired:self.probe.kill();self.probe.wait()
-            if subprocess.run(['docker','inspect',AUX],capture_output=True).returncode==0:
-                command('docker','stop','-t','30',AUX,timeout=40);command('docker','rm',AUX)
+            stop_sensor(getattr(self, 'probe', None), self.watch)
 
 
 def theory(info, hw):

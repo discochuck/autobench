@@ -84,15 +84,41 @@ class QueueTests(unittest.TestCase):
     def test_worker_defers_during_recovery_and_resumes_after(self):
         autobench.observe(self.db, self.key, [self.release('b', '123')], self.config)
         with patch('autobench.labflow_recovery_pending', return_value=True), \
-             patch('autobench._run_managed') as adapter:
+             patch('autobench._run_managed') as dispatch, \
+             patch('autobench.subprocess.run') as adapter:
             autobench.run_job(self.db, self.state)
-            adapter.assert_not_called()
+            dispatch.assert_not_called()
+            adapter.assert_called_once_with(
+                ['labflow', 'recover', '--auto', '--max-attempts', '1', '--gpu', 'default',
+                 '--project-root', str((self.state / 'runs').resolve())], check=True, timeout=300)
         self.assertEqual(self.db.execute('SELECT state FROM jobs').fetchone()[0], 'deferred')
         with patch('autobench.labflow_recovery_pending', return_value=False), \
              patch('autobench._run_managed', side_effect=FileNotFoundError('runner missing')) as adapter:
             autobench.run_job(self.db, self.state)
             adapter.assert_called_once()
         self.assertEqual(self.db.execute('SELECT state FROM jobs').fetchone()[0], 'failed')
+
+    def test_leaderboard_extracts_k_suffix_labels(self):
+        import leaderboard
+        run_dir = self.state / 'lb-run'
+        run_dir.mkdir()
+        (run_dir / 'benchmark-metrics.json').write_text(json.dumps({
+            'sections': [
+                {'title': 'Decode', 'rows': [
+                    {'label': 'Decode (tok/s)', 'values': [97.6, 97.9]},
+                    {'label': '4K decode (tok/s)', 'values': [93.3, 93.2]},
+                ]},
+                {'title': 'Prefill', 'rows': [
+                    {'label': '4K prefill (tok/s)', 'values': [4071.9, 4057.0]},
+                    {'label': '127K prefill (tok/s)', 'values': [2501.8, 2497.2]},
+                ]},
+            ]
+        }))
+        metrics = leaderboard._extract_metrics(run_dir)
+        self.assertEqual(metrics['short_decode'], 97.9)
+        self.assertEqual(metrics['decode_4k'], 93.2)
+        self.assertEqual(metrics['prefill_4k'], 4057.0)
+        self.assertEqual(metrics['prefill_128k'], 2497.2)
 
     def test_worker_receipt_and_report(self):
         autobench.observe(self.db, self.key, [self.release('b', '123')], self.config)

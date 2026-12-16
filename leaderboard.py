@@ -7,12 +7,20 @@ import argparse
 import json
 import math
 from pathlib import Path
+import re
 
 
 def _num(val) -> float | None:
     if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
         return float(val)
     return None
+
+
+def _parse_label_tokens(label: str) -> int | None:
+    if m := re.search(r'(\d+)\s*[kK]\b', label):
+        return int(m.group(1)) * 1024
+    digits = ''.join(c for c in label if c.isdigit())
+    return int(digits) if digits else None
 
 
 def _extract_metrics(run_dir: Path) -> dict:
@@ -39,8 +47,8 @@ def _extract_metrics(run_dir: Path) -> dict:
         if rows:
             out['short_decode'] = cand(rows[0].get('values', []))
         for r in rows:
-            digits = ''.join(c for c in r.get('label', '') if c.isdigit())
-            if digits and 3800 <= int(digits) <= 4300:
+            n = _parse_label_tokens(r.get('label', ''))
+            if n is not None and 3800 <= n <= 4300:
                 out['decode_4k'] = cand(r.get('values', []))
                 break
     if pp := secs.get('prefill'):
@@ -49,9 +57,8 @@ def _extract_metrics(run_dir: Path) -> dict:
             v = cand(r.get('values', []))
             if v is not None:
                 vals.append(v)
-            digits = ''.join(c for c in r.get('label', '') if c.isdigit())
-            if digits:
-                n = int(digits)
+            n = _parse_label_tokens(r.get('label', ''))
+            if n is not None:
                 if 3800 <= n <= 4300 and out['prefill_4k'] is None:
                     out['prefill_4k'] = v
                 elif n >= 120000 and out['prefill_128k'] is None:

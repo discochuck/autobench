@@ -899,6 +899,15 @@ def run_job(db, state, gpu=None, *, pause_server=False):
                 if _gpu_key(json.loads(stale_payload).get('profile', {}).get('gpu')) == target_gpu:
                     db.execute("UPDATE jobs SET state='failed', updated=? WHERE id=?", (time.time(), stale_id))
         if labflow_recovery_pending(target_gpu):
+            # Labflow checks project ownership under its nonblocking GPU lock.
+            # A busy GPU, failed recovery or older CLI leaves dispatch deferred.
+            try:
+                subprocess.run(['labflow', 'recover', '--auto', '--max-attempts', '1',
+                                '--gpu', target_gpu, '--project-root', str((state / 'runs').resolve())],
+                               check=True, timeout=300)
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f'Labflow recovery unavailable: {exc}', file=sys.stderr)
+        if labflow_recovery_pending(target_gpu):
             with db:
                 for jid, raw_payload in db.execute(
                     "SELECT id, payload FROM jobs WHERE state IN ('queued', 'running')"

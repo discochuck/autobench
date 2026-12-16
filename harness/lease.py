@@ -74,7 +74,7 @@ def query_labflow_recovery(
         return False
     run = runner or _default_runner
     cmd = ['labflow', 'status', '--json']
-    if gpu and str(gpu) != 'default':
+    if gpu is not None:
         cmd += ['--gpu', str(gpu)]
     try:
         proc = run(cmd, timeout=5.0)
@@ -288,7 +288,7 @@ def build_labflow_command(
     """Construct a Labflow v1 protocol command and lease JSON output path."""
     lease_json = run_dir / 'lease.json'
     cmd = ['labflow', 'run', '--project', str(run_dir), '--priority', '0', '--lease-json', str(lease_json)]
-    if gpu != 'default':
+    if gpu is not None:
         cmd += ['--gpu', gpu]
     if timeout_s:
         cmd += ['--timeout', str(timeout_s)]

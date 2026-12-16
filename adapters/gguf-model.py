@@ -169,7 +169,6 @@ def text_quality(experiment, bench, output, role, *, grader_image=None):
     evidence = output / 'quality' / role
     evidence.mkdir(parents=True)
     cases = []
-    label_args = ['--label', 'labflow.job=' + os.environ['LABFLOW_JOB']] if os.environ.get('LABFLOW_JOB') else []
     for name, prompt, tests in REPAIR_TASKS:
         response = bench.streaming(experiment.template(prompt), 512, experiment.watch)
         raw = response['text'].strip()
@@ -180,7 +179,7 @@ def text_quality(experiment, bench, output, role, *, grader_image=None):
             ['docker', 'run', '--pull', 'never', '--rm', '-i', '--network', 'none',
              '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
              '--pids-limit', '32', '--memory', '128m', '--cpus', '1',
-             *label_args,
+             *bench.job_labels(),
              '--entrypoint', '/usr/bin/timeout', image, '20', 'python3', '-I', '-'],
             input=code + '\n\n' + tests + "\nprint('AUTOBENCH_REPAIR_PASS')\n",
             capture_output=True, text=True, timeout=30,
@@ -299,7 +298,12 @@ def run(job, output):
     bench.BASE = f'http://127.0.0.1:{server_port}'
     platform_kind = detect_platform()
     backend_name = profile.get('backend', 'rocm')
-    device_flags = docker_device_flags(backend_name, gpu=profile.get('gpu'), platform_kind=platform_kind)
+    gpu = profile.get('gpu')
+    if backend_name == 'rocm':
+        device_flags = docker_device_flags(backend_name, platform_kind=platform_kind)
+        device_flags += bench.gpu_env_flags(gpu)
+    else:
+        device_flags = docker_device_flags(backend_name, gpu=gpu, platform_kind=platform_kind)
     memory_limit = profile.get('memory_limit')
     bench.configure(
         root=output,
@@ -331,32 +335,24 @@ def run(job, output):
         first_token = None
         token_times = []
         chunks = []
-        request = Request(bench.BASE + '/completion', data=json.dumps(payload).encode(),
-                          headers={'Content-Type': 'application/json'})
-        watch.check()
         final = {}
-        with urlopen(request, timeout=1800) as response:
-            with watch.lock:
-                watch.responses.add(response)
-            try:
-                for line in response:
-                    watch.check()
-                    if line.startswith(b'data:'):
-                        event = json.loads(line[5:])
-                        if event.get('error'):
-                            raise RuntimeError(str(event['error']))
-                        now_t = time.monotonic() - start
-                        if event.get('tokens') or event.get('content'):
-                            if first_token is None:
-                                first_token = now_t
-                            token_times.append(now_t)
-                        if trace and event.get('content'):
-                            chunks.append(now_t)
-                        if event.get('stop'):
-                            final = event
-            finally:
-                with watch.lock:
-                    watch.responses.discard(response)
+        with bench.open_watched_request(watch, bench.BASE + '/completion', json.dumps(payload).encode(),
+                                        {'Content-Type': 'application/json'}, timeout=1800) as response:
+            for line in response:
+                watch.check()
+                if line.startswith(b'data:'):
+                    event = json.loads(line[5:])
+                    if event.get('error'):
+                        raise RuntimeError(str(event['error']))
+                    now_t = time.monotonic() - start
+                    if event.get('tokens') or event.get('content'):
+                        if first_token is None:
+                            first_token = now_t
+                        token_times.append(now_t)
+                    if trace and event.get('content'):
+                        chunks.append(now_t)
+                    if event.get('stop'):
+                        final = event
         watch.check()
         timings = final.get('timings', {})
         itls = [b - a for a, b in zip(token_times, token_times[1:]) if b >= a]
@@ -445,6 +441,12 @@ def run(job, output):
             else:
                 command += ['--network', 'none']
             bench.command(*command, '--entrypoint', entrypoint, image, *args)
+
+        def sensor_command(self, path):
+            return bench.sensor_command(bench.AUX, images['baseline'], path, [
+                '--memory', '2g', '--memory-swap', '2g', *device_flags,
+                '-v', f'{output}:/models/{output.name}:ro',
+            ])
 
         def start(self, config):
             self.prepared = False
