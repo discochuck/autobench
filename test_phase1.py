@@ -118,6 +118,10 @@ class MatchedBuildTests(unittest.TestCase):
         self.assertIn('-DGGML_HIP=ON', flags_rocm)
         self.assertFalse(any('gfx1201' in f for f in flags_rocm))
         self.assertEqual(tgt_rocm, 'default')
+        ik = mod.build_recipe_spec({'gpu_targets': 'gfx1100'}, 'ikawrakow/ik_llama.cpp')
+        self.assertIn('-DAMDGPU_TARGETS=gfx1100', ik['cmake_flags'])
+        self.assertIn('-DGGML_HIPBLAS=ON', ik['cmake_flags'])
+        self.assertIn('-DLLAMA_BUILD_EXAMPLES=ON', ik['cmake_flags'])
 
         flags_cuda, tgt_cuda = mod.build_cmake_flags({'backend': 'cuda', 'gpu_targets': '89'})
         self.assertIn('-DGGML_CUDA=ON', flags_cuda)

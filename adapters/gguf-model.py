@@ -28,7 +28,7 @@ from autobench_stats import (
 from benchmark_workloads import (
     Checkpoints, REPAIR_TASKS, percentile, quality_suite_passed,
 )
-from harness.screen import measure_screen
+from harness.screen import measure_screen, sample_label, timing_samples
 from harness.backends import docker_device_flags
 from harness.effective_config import (
     explicit_perf_flags, parse_effective_config, parse_system_info,
@@ -285,7 +285,7 @@ def tuning_sweep(experiment, bench, output, config, specs, target_length):
             control = experiment.measure(best, label + '-retained')
         else:
             control = right
-    return {'best_trial': best, 'promotion': 'pending qualification', 'trials': decisions}
+    return {'best_trial': best, 'best_sample': control, 'promotion': 'pending qualification', 'trials': decisions}
 
 
 def run(job, output):
@@ -633,9 +633,12 @@ def run(job, output):
 
     experiment = Experiment()
     experiment.draft_model = profile.get('draft_model')
+    is_ik = job.get('source', '').endswith('/ik_llama.cpp')
     args = ['--ctx-size', str(bench.CTX), '--parallel', '1', '--jinja',
-            '--slots', '--host', '0.0.0.0', '--port', '8080',
-            '--n-gpu-layers', str(profile['gpu_layers']), '--fit', 'off',
+            *([] if is_ik else ['--slots']),
+            '--host', '0.0.0.0', '--port', '8080',
+            '--n-gpu-layers', str(profile['gpu_layers']),
+            *([] if is_ik else ['--fit', 'off']),
             *explicit_perf_flags(profile),
             *profile.get('default_engine_flags', []), *profile.get('engine_flags', [])]
     configurations = {name: {'name': name, 'args': ['--model', name, *args]} for name in models}
@@ -687,8 +690,25 @@ def run(job, output):
                     result['quality'][role]['glb'] = glb_quality(experiment, bench, output, role, glb)
                 write(output / 'quality.json', result['quality'])
         if specs := profile.get('tuning_sweep'):
-            result['tuning'] = tuning_sweep(
+            tuning = tuning_sweep(
                 experiment, bench, output, configurations['candidate'], specs, max(prefill_lengths))
+            best_sample = tuning.pop('best_sample', None)
+            result['tuning'] = tuning
+            if best_sample and any(t.get('passed') for t in tuning.get('trials', [])):
+                # Report the retained sweep separately from the matched verdict.
+                tuned = result['metrics']
+                for metric, value in [('decode', best_sample['c1_decode']), ('startup', best_sample['startup_s']),
+                                      ('ttft', best_sample['ttft_short_s']),
+                                      ('vram_peak_mib', best_sample['memory']['gpu_peak_used_mib'])]:
+                    tuned.setdefault(sample_label(metric, None), {})['tuned'] = round(value, 6)
+                values = {}
+                for group in best_sample['prefills'].values():
+                    for rep, probe in enumerate(group['samples'], 1):
+                        length = probe['timings']['prompt_n']
+                        for point in timing_samples({}, length, rep, probe):
+                            values.setdefault(sample_label(point['metric'], length), []).append(point['value'])
+                for label, samples in values.items():
+                    tuned.setdefault(label, {})['tuned'] = round(statistics.median(samples), 6)
         if serving := profile.get('serving'):
             result['serving'] = {}
             clients = serving['clients']

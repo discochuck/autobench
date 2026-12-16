@@ -34,7 +34,7 @@ def pinned_image(image: str, revision: str) -> str:
     return info['Id']
 
 
-def build_cmake_flags(profile: dict[str, Any]) -> tuple[list[str], str]:
+def build_cmake_flags(profile: dict[str, Any], repo: str = '') -> tuple[list[str], str]:
     """Compute backend-appropriate CMake flags from profile config (no hardcoded GPU target)."""
     backend = str(profile.get('backend', 'rocm')).strip().lower()
     targets = str(profile.get('gpu_targets') or '').strip()
@@ -42,7 +42,7 @@ def build_cmake_flags(profile: dict[str, Any]) -> tuple[list[str], str]:
         '-DCMAKE_BUILD_TYPE=Release',
         '-DGGML_NATIVE=OFF',
         '-DLLAMA_BUILD_TESTS=OFF',
-        '-DLLAMA_BUILD_EXAMPLES=OFF',
+        '-DLLAMA_BUILD_EXAMPLES=ON' if repo == 'ikawrakow/ik_llama.cpp' else '-DLLAMA_BUILD_EXAMPLES=OFF',
         '-DLLAMA_BUILD_TOOLS=ON',
         '-DLLAMA_USE_PREBUILT_UI=OFF',
         '-DLLAMA_BUILD_UI=OFF',
@@ -53,6 +53,10 @@ def build_cmake_flags(profile: dict[str, Any]) -> tuple[list[str], str]:
     ]
     if backend == 'rocm':
         flags.append('-DGGML_HIP=ON')
+        if repo == 'ikawrakow/ik_llama.cpp':
+            flags.append('-DGGML_HIPBLAS=ON')
+            if targets:
+                flags.append(f'-DAMDGPU_TARGETS={targets}')
         if targets:
             flags.append(f'-DCMAKE_HIP_ARCHITECTURES={targets}')
     elif backend == 'cuda':
@@ -66,8 +70,8 @@ def build_cmake_flags(profile: dict[str, Any]) -> tuple[list[str], str]:
     return flags, targets or 'default'
 
 
-def build_recipe_spec(profile: dict[str, Any]) -> dict[str, Any]:
-    flags, targets = build_cmake_flags(profile)
+def build_recipe_spec(profile: dict[str, Any], repo: str = '') -> dict[str, Any]:
+    flags, targets = build_cmake_flags(profile, repo)
     spec = {
         'backend': str(profile.get('backend', 'rocm')).strip().lower(),
         'builder_image': profile.get('builder_image', ''),
@@ -147,6 +151,7 @@ RUN --mount=type=cache,id=autobench-llama-ccache,target=/ccache \\
     cmake -S /src -B /build -G Ninja $CCACHE_FLAGS {joined_flags} \\
     && cmake --build /build --target llama-server llama-perplexity -j {jobs} || \\
        cmake --build /build --target llama-server -j {jobs}
+RUN find /build -name '*.so*' ! -path '/build/bin/*' -exec cp -Pn -t /build/bin/ {{}} +
 RUN cp /build/CMakeCache.txt /build/bin/CMakeCache.txt && \\
     sha256sum /build/bin/llama-server | awk '{{print $1}}' > /build/bin/.llama-server.sha256 && \\
     sha256sum /build/bin/CMakeCache.txt | awk '{{print $1}}' > /build/bin/.cmake-cache.sha256
@@ -212,7 +217,7 @@ def build_image(
     role: str = 'candidate',
     temporary: bool = True,
 ) -> tuple[str, dict[str, Any]]:
-    recipe = build_recipe_spec(profile)
+    recipe = build_recipe_spec(profile, repo)
     recipe_sha = recipe['recipe_sha256']
     cache_file = _cache_path(output)
     if not temporary:
@@ -298,7 +303,7 @@ def prepare(job: dict[str, Any], output: Path) -> None:
     if repo not in {'ggml-org/llama.cpp', 'opensensenova/llama.cpp', 'ikawrakow/ik_llama.cpp'}:
         raise ValueError('Unknown llama.cpp build source')
 
-    recipe = build_recipe_spec(profile)
+    recipe = build_recipe_spec(profile, repo)
     provenance: dict[str, Any] = {'recipe': recipe, 'arms': {}}
 
     if runtime := baseline.get('runtime'):

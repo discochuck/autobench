@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Canvi Autobench Portfolio when run state changes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+Unit=autobench-canvi.service
+
+[Install]
+WantedBy=timers.target

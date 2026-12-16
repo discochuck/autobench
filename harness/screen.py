@@ -36,15 +36,19 @@ def timing_samples(item, length, rep, probe):
                        source=probe.get('sources', {}).get(metric, source))
 
 
+def sample_label(metric, length):
+    label = f'{length // 1024}K' if length and length % 1024 == 0 else str(length or 'panel')
+    return f'{label} {metric}'
+
+
 def summarize(design, samples, reports, configs):
     values = defaultdict(lambda: defaultdict(list))
     for s in samples:
         values[(s['metric'], s['length'], s['arm'])][s['launch']].append(s['value'])
     metrics = {}
     for (metric, length, arm), by_launch in values.items():
-        label = f'{length // 1024}K' if length and length % 1024 == 0 else str(length or 'panel')
         role = 'baseline' if arm == 'baseline' else 'matched'
-        metrics.setdefault(f'{label} {metric}', {})[role] = round(statistics.median(
+        metrics.setdefault(sample_label(metric, length), {})[role] = round(statistics.median(
             statistics.median(v) for v in by_launch.values()), 6)
     result = dict(design=design, samples=samples, metrics=metrics, contention=evaluate_run_contention(reports))
     if configs:
