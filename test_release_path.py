@@ -139,14 +139,18 @@ add_custom_target(llama-server ALL)
             suite.write_text('prefill_lengths = [64, 128, 256, 512, 1024]\ncontext_decode_tokens = 16\nrepeats=2\n')
             args = argparse.Namespace(model=model, output=root/'out', backend='vulkan', repo=str(src),
                 old_ref='old', new_ref='new', adapter=None, pause_server=False, use_labflow=False, gpu=None,
-                context_size=131072, suite=str(suite), timeout=60)
-            with contextlib.redirect_stdout(io.StringIO()):
+                context_size=131072, suite=str(suite), timeout=60, check_output=True)
+            fixture_env = dict(platform_kind='linux-amd', gpu=dict(name='fixture', driver_version='1'),
+                               kernel='fixture', cpu='fixture')
+            with contextlib.redirect_stdout(io.StringIO()), patch('autobench._collect_environment', return_value=fixture_env):
                 out, recipe = autobench.cmd_ab(args, state=root/'state',
                     lease_factory=lambda st, g, **kw: LocalLease(st, g, port_probe=lambda _:False))
             self.assertEqual([recipe['baseline_revision'], recipe['revision']], refs)
             for role in ('baseline', 'candidate'):
                 self.assertEqual(len(recipe['subject'][role]['engine']['binary_sha256']), 64)
             self.assertEqual(recipe['design']['blocks'], 2)
+            self.assertEqual(len(recipe['workload']['prompt_sha256']), 64)
+            self.assertEqual(recipe['quality']['candidate']['passed'], 20)
             self.assertEqual(recipe['config']['sampling']['n_predict'], 16)
             self.assertIsNone(recipe['subject']['candidate']['model']['revision'])
             report = (out / 'REPORT.md').read_text()
@@ -154,3 +158,7 @@ add_custom_target(llama-server ALL)
             if shutil.which('rsvg-convert'):
                 self.assertIn('cards/1/benchmark.png', report)
             self.assertTrue((out / 'report.html').exists())
+            from harness.tracker import read_attempt
+            attempt = read_attempt(out, None, {})
+            self.assertIsNone(attempt['issue'])
+            self.assertEqual(attempt['quality'], 'passed')

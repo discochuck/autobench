@@ -12,8 +12,8 @@ from typing import Any
 class ProfileHistory:
     """Tracks release ratios vs a fixed anchor and vs the previous accepted release."""
 
-    def __init__(self, path: str | Path):
-        self.path = Path(path)
+    def __init__(self, path: str | Path | None = None):
+        self.path = Path(path) if path is not None else None
         self.data: dict[str, Any] = {
             'schema_version': 1,
             'anchor': None,
@@ -21,7 +21,7 @@ class ProfileHistory:
             'aa_canaries': [],
             'reanchors': [],
         }
-        if self.path.is_file():
+        if self.path is not None and self.path.is_file():
             try:
                 loaded = json.loads(self.path.read_text())
                 if isinstance(loaded, dict):
@@ -163,6 +163,8 @@ class ProfileHistory:
         return event
 
     def save(self) -> None:
+        if self.path is None:
+            raise ValueError("In-memory history has no output path")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix('.tmp')
         tmp.write_text(json.dumps(self.data, indent=2) + '\n')

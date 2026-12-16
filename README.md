@@ -62,6 +62,42 @@ Replace OLD and NEW with your refs. Run the same-build A/A first to record launc
 4. On the primary display GPU, native preflight estimates weights plus KV and reserve where memory counters are available. Pass `--need-vram-mib N` to require a verified minimum plus display reserve. Missing automatic telemetry produces a warning. Available signals vary by OS. Windows and WSL use dedicated memory counters, with the largest dedicated adapter first. Shared memory, resets, competing graphics use and sentinel drift can invalidate a run when measured. No probe guarantees protection from a driver reset.
 5. Standalone mode refuses a detected active server. For a compatible Docker router set `AUTOBENCH_ROUTER_CONTAINER`, optionally `AUTOBENCH_ROUTER_URL` (default http://127.0.0.1:8080) and `AUTOBENCH_ROUTER_MODEL`, then use `--pause-server`. Restore verifies health and a completion. Run `autobench recover` after interruption using the same state and router settings. With `--use-labflow`, configure the router or service hooks in Labflow first. Use one queue or shared state directory per GPU.
 
+## Personal release tracker
+
+Build a private, offline dashboard from the current state directory. The tracker runs without a GPU, network, sources.toml or Labflow. It reads the jobs and observed releases tables, worker attempts under `runs/`, and standalone comparisons under `ab/`. An optional import can be another state directory, a parent of custom attempts or an individual attempt directory.
+
+```sh
+autobench tracker build --profile daily
+autobench tracker build --profile daily --import /path/to/another/.autobench
+```
+
+Open the printed `index.html` locally with JavaScript enabled. Search by source, release label or commit. Expand **Observed releases** to find gaps. Select a day to filter the run history, then select an attempt for evidence. The bars count attempts on active UTC days, including retries. Job state is the latest queue state and may differ from an older attempt's verdict.
+
+Optionally supply `--labflow-state PATH` to remember a Labflow state directory and block recommendations while any GPU has pending recovery. Each named profile remembers imports and the selected baseline under `STATE/tracker/PROFILE/`. Rebuild to refresh. The HTML and JSON contain local links and run details. Keep them private. The original linked artifacts must stay in place.
+
+### Enable recommendations
+
+Identify the commit you actually run. Use a trusted source build for the baseline, then run an A/A calibration and two A/B comparisons with the same settings. Choose a suite that fits your GPU. The example uses the default speed-128k suite.
+
+```sh
+autobench ab OLD OLD --model model.gguf --blocks 4
+autobench ab OLD NEW --model model.gguf --blocks 4 --check-output
+autobench ab OLD NEW --model model.gguf --blocks 4 --check-output
+autobench tracker build --profile daily --pin /path/to/first/comparison/recipe.json --primary 32768
+```
+
+Pinning selects the **baseline** of an imported recipe and its environment. The default primary length is the most frequently measured decode length for that profile, with ties resolved in suite order. All configured populated lengths must have usable prefill, decode and TTFT evidence. Repin explicitly after changing installations, models or drivers. Use another profile to retain a separate reference.
+
+The native `--check-output` option compares hashes of generated text across repeats and launches. An unstable baseline leaves quality unknown. An exact match establishes parity on the tested prompts only. A difference warrants inspection and can reflect harmless numerical variation. The screen does not assess correctness on other tasks.
+
+- **Blocked** indicates memory or recovery problems.
+- **Retest** covers unverified identity, missing evidence, contention, uncertain measurements or a pending confirmation.
+- **Hold** indicates a regression, failed check or insufficient primary gain.
+- **Check quality** indicates a speed gain with missing quality evidence.
+- **Upgrade candidate** requires two distinct passing comparisons of the same build against the pinned installation. Installation remains manual.
+
+Historical attempts without matched build flags, prompt hashes or statistical evidence stay visible. After three comparable releases, the dashboard shows a decode drift signal against the pinned reference. Same-build drift is tracked separately. Both signals are diagnostic. For opt-in monitoring, run the existing `autobench poll` and `autobench work` workflow separately, then rebuild the tracker. Building the dashboard never schedules jobs or changes servers.
+
 ## Core Commands
 
 ```sh

@@ -1540,6 +1540,7 @@ def build_canonical_recipe(job_id, summary, run_dir=None):
     }
 
     workload_block = {
+        'prompt_sha256': result.get('prompt_sha256'),
         'suite': (profile.get('suites') or [None])[0],
         'suites': profile.get('suites') or [],
         'lengths': list(env_file_data.get('prefill_lengths') or profile.get('prefill_lengths') or []),
@@ -1951,6 +1952,7 @@ def _execute_ab(args, state_dir, model_path, out_dir, runner, lease_factory):
         'decode_tokens': int(suite_def.get('context_decode_tokens', 128)),
         'prefill_repeats': suite_def.get('repeats'),
         'blocks': getattr(args, 'blocks', 2),
+        'check_output': getattr(args, 'check_output', False),
         'gpu': args.gpu,
         'suites': [args.suite],
         'command': adapter_cmd,
@@ -2052,6 +2054,8 @@ def main():
     parser.add_argument('--config', type=Path, default=default_cfg)
     parser.add_argument('--state', type=Path, default=default_state)
     sub = parser.add_subparsers(dest='action', required=True)
+    from harness import tracker
+    tracker.register(sub)
     sub.add_parser('inventory', help='Scan local repos and HF cache into inventory.json')
     sub.add_parser('poll', help='Poll configured upstreams for new releases')
     p_work = sub.add_parser('work', help='Execute one queued benchmark job (standalone or via Labflow)')
@@ -2113,6 +2117,8 @@ def main():
     p_ab.add_argument('--backend', default='auto', choices=['auto', 'rocm', 'cuda', 'vulkan', 'metal'])
     p_ab.add_argument('--context-size', type=int, default=None)
     p_ab.add_argument('--gpu', default=None)
+    p_ab.add_argument('--check-output', action='store_true',
+                      help='Require exact native streamed text parity with a stable baseline')
     p_ab.add_argument('--blocks', type=int, choices=range(2, 7), default=2)
     p_ab.add_argument('--need-vram-mib', type=int, help='Minimum free MiB before display reserve')
     p_ab.add_argument('--output', default=None, help='Output directory for artifacts')
@@ -2145,6 +2151,8 @@ def main():
     p_gc.add_argument('--dry-run', action='store_true', help='Report what would be removed without deleting')
 
     args = parser.parse_args()
+    if args.action == 'tracker':
+        return tracker.run(args)
     if args.action == 'ab':
         cmd_ab(args, state=args.state.expanduser().resolve())
         return

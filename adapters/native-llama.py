@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -57,6 +58,7 @@ def _stream_completion(base: str, prompt: Any, n_predict: int, *, ignore_eos: bo
     first_t: float | None = None
     token_times: list[float] = []
     final: dict[str, Any] = {}
+    chunks = []
     with urlopen(req, timeout=timeout) as resp:
         for raw_line in resp:
             if not raw_line.startswith(b'data:'):
@@ -69,6 +71,7 @@ def _stream_completion(base: str, prompt: Any, n_predict: int, *, ignore_eos: bo
                 if first_t is None:
                     first_t = now_t
                 token_times.append(now_t)
+                chunks.append(event.get('content') or '')
             if event.get('stop'):
                 final = event
     timings = final.get('timings') or {}
@@ -77,6 +80,7 @@ def _stream_completion(base: str, prompt: Any, n_predict: int, *, ignore_eos: bo
     itl_p95 = itls[int(0.95 * (len(itls) - 1))] if itls else None
     return {
         'timings': timings,
+        'output_sha256': hashlib.sha256(''.join(chunks).encode()).hexdigest() if any(chunks) else None,
         'ttft_s': first_t,
         'itl_p50_s': itl_p50,
         'itl_p95_s': itl_p95,
@@ -150,6 +154,7 @@ def run(job: dict[str, Any], out_dir: Path) -> None:
     samples: list[dict[str, Any]] = []
     configs, reports = [], []
     prompt_cache: dict[int, list[int]] = {}
+    outputs = {'baseline': {}, 'candidate': {}}
     sentinel_drifts: list[dict[str, Any]] = []
 
     for item in design['schedule']:
@@ -217,6 +222,8 @@ def run(job: dict[str, Any], out_dir: Path) -> None:
                         t_s = time.time()
                         probe = _stream_completion(base_url, toks, decode_tokens, ignore_eos=True)
                         t_e = time.time()
+                        if profile.get('check_output'):
+                            outputs[arm].setdefault(length, []).append(probe['output_sha256'])
                         timings = probe['timings']
                         if not timings.get('prompt_per_second') or not timings.get('predicted_per_second'):
                             raise RuntimeError('Incomplete server throughput timings')
@@ -242,6 +249,17 @@ def run(job: dict[str, Any], out_dir: Path) -> None:
         reports.append(monitor.report(item, drift))
 
     result = summarize(design, samples, reports, configs)
+    if profile.get('check_output'):
+        # A non-deterministic baseline cannot establish an exact-match expectation.
+        stable = all(None not in values and len(set(values)) == 1 for values in outputs['baseline'].values())
+        quality = {}
+        for role, by_length in outputs.items():
+            matches = sum(x == outputs['baseline'][n][0] for n, values in by_length.items() for x in values)
+            total = sum(map(len, by_length.values()))
+            quality[role] = dict(check='exact streamed text', passed=matches, scored=total) if stable else {
+                'status': 'unavailable', 'reason': 'Missing or unstable baseline output'}
+        result.update(quality=quality, output_hashes=outputs)
+    result['prompt_sha256'] = hashlib.sha256(json.dumps(prompt_cache, sort_keys=True).encode()).hexdigest()
     result['config']['requested_args'] = common_flags
     result.update(sentinel_drifts=sentinel_drifts, preflight=preflight, same_build=same,
                   binary_hashes=hashes)
