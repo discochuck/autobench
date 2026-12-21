@@ -50,15 +50,61 @@ def baseline_spread(rows, metrics):
             if (values := [extract(row) for row in rows])}
 
 
-def quality_suite_passed(suite):
-    if suite.get('status') in ('not_measured', 'unavailable'):
-        repair_ok = True
-    else:
-        repair_ok = suite.get('passed') == suite.get('scored')
+def quality_suite_status(
+    suite,
+    *,
+    expected_cases=None,
+    expected_retrieval_cells=None,
+):
+    """Return 'passed', 'failed', or 'unverified' for a quality suite receipt.
+
+    Never treats empty dicts `{}`, zero-scored suites, or `unavailable`/`not_measured`
+    statuses as passing. Explicit retrieval or GLB failures always return 'failed'.
+    """
+    if not isinstance(suite, dict) or not suite:
+        return 'unverified'
+    retrieval = suite.get('retrieval')
+    if isinstance(retrieval, list) and any(not check.get('passed') for check in retrieval):
+        return 'failed'
+    if 'glb' in suite and suite['glb'].get('passed') is not True:
+        return 'failed'
+    if suite.get('status') in ('not_measured', 'unavailable', 'incomplete'):
+        return 'unverified'
+    scored = suite.get('scored')
+    passed = suite.get('passed')
+    if not isinstance(scored, int) or isinstance(scored, bool) or scored <= 0:
+        return 'unverified' if scored in (None, 0) else 'failed'
+    if expected_cases is not None:
+        exp_set = set(expected_cases)
+        if scored < len(exp_set):
+            return 'failed'
+        cases = suite.get('repair') or suite.get('cases') or []
+        if cases:
+            got_ids = {c.get('id') or c.get('name') for c in cases if isinstance(c, dict)}
+            if not exp_set.issubset(got_ids):
+                return 'failed'
+    if expected_retrieval_cells is not None:
+        if not isinstance(retrieval, list) or len(retrieval) < int(expected_retrieval_cells):
+            return 'failed'
+    if passed != scored:
+        return 'failed'
+    return 'passed'
+
+
+def quality_suite_passed(
+    suite,
+    *,
+    expected_cases=None,
+    expected_retrieval_cells=None,
+):
+    """Return True only when a non-empty quality suite is measured and passes every check."""
     return (
-        repair_ok
-        and all(check.get('passed') for check in suite.get('retrieval', []))
-        and ('glb' not in suite or suite['glb'].get('passed') is True)
+        quality_suite_status(
+            suite,
+            expected_cases=expected_cases,
+            expected_retrieval_cells=expected_retrieval_cells,
+        )
+        == 'passed'
     )
 
 

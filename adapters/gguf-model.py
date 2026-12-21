@@ -23,7 +23,7 @@ for _p in (str(HERE), str(HERE.parent)):
         sys.path.insert(0, _p)
 from autobench import candidates, digest, stage_model, write
 from autobench_stats import (
-    DEFAULT_DELTAS, reps_for_length,
+    DEFAULT_DELTAS, reps_for_length, reps_for_suite,
 )
 from benchmark_workloads import (
     Checkpoints, REPAIR_TASKS, percentile, quality_suite_passed,
@@ -31,7 +31,7 @@ from benchmark_workloads import (
 from harness.screen import measure_screen, sample_label, timing_samples
 from harness.backends import docker_device_flags
 from harness.effective_config import (
-    explicit_perf_flags, parse_effective_config, parse_system_info,
+    explicit_perf_flags, parse_effective_config, parse_effective_config_with_provenance, parse_system_info,
 )
 from harness.environment import detect_platform
 
@@ -499,7 +499,14 @@ def run(job, output):
                 startup_log = lp.stdout + lp.stderr
             except Exception:
                 pass
-            effective_cfg = parse_effective_config(props, startup_log, requested_args=config.get('args'))
+            eff_bundle = parse_effective_config_with_provenance(
+                props,
+                startup_log,
+                requested_args=config.get('args'),
+                engine='llama.cpp',
+                is_moe=bool(profile.get('is_moe') or 'inkling' in str(profile.get('fixture', '')).lower()),
+            )
+            effective_cfg = eff_bundle['values']
             sys_info = parse_system_info(startup_log)
             self.prepare()
             if soak_s > 0:
@@ -524,19 +531,21 @@ def run(job, output):
             prefills = {}
             for length, tokens in self.prefills.items():
                 n_tok = int(length)
-                fixed_reps = profile.get('prefill_repeats')
-                if fixed_reps is not None:
-                    warmups, reps = 1, max(2, int(fixed_reps))
-                else:
-                    warmups, reps = reps_for_length(n_tok)
+                warmups, reps = reps_for_suite(
+                    n_tok,
+                    suite_revision=profile.get('suite_revision'),
+                    repeats=profile.get('prefill_repeats'),
+                )
+                tok_sha = hashlib.sha256(','.join(map(str, tokens)).encode()).hexdigest()
 
-                def prefill_set(tokens=tokens, n_tok=n_tok, reps=reps, warmups=warmups):
+                def prefill_set(tokens=tokens, n_tok=n_tok, reps=reps, warmups=warmups, tok_sha=tok_sha):
                     for _ in range(warmups):
                         stream(tokens, 1, self.watch)
-                    probes = [
-                        stream(tokens, context_decode_tokens, self.watch, ignore_eos=True)
-                        for _ in range(reps)
-                    ]
+                    probes = []
+                    for _ in range(reps):
+                        p = stream(tokens, context_decode_tokens, self.watch, ignore_eos=True)
+                        p['submitted_token_ids_sha256'] = tok_sha
+                        probes.append(p)
                     if any(row['timings']['prompt_n'] != n_tok
                            or row['timings'].get('cache_n', 0) for row in probes):
                         raise RuntimeError(f'Unexpected prompt length or cache reuse in {n_tok}-token prefill')
@@ -580,7 +589,11 @@ def run(job, output):
                 'samples': samples, 'short_samples': ttft,
                 'ttft_short_s': statistics.median(r['ttft_s'] for r in ttft), 'prefills': prefills,
                 'power_scheme': power, 'memory': memory, 'ok': True,
-                'effective_config': effective_cfg, 'system_info': sys_info,
+                'effective_config': effective_cfg,
+                'effective_config_provenance': eff_bundle['provenance'],
+                'placement': eff_bundle['placement'],
+                'residency_class': eff_bundle['residency_class'],
+                'system_info': sys_info,
                 'sentinel_start_toks': sentinel_start, 'sentinel_end_toks': sentinel_end,
                 'sentinel_drift_pct': round(sentinel_drift_pct, 3),
             }
@@ -636,13 +649,16 @@ def run(job, output):
     experiment = Experiment()
     experiment.draft_model = profile.get('draft_model')
     is_ik = job.get('source', '').endswith('/ik_llama.cpp')
+    extra_cfg_flags = [*profile.get('default_engine_flags', []), *profile.get('engine_flags', [])]
+    has_lv = any(str(f) in ('-lv', '--log-verbosity') for f in extra_cfg_flags)
     args = ['--ctx-size', str(bench.CTX), '--parallel', '1', '--jinja',
             *([] if is_ik else ['--slots']),
             '--host', '0.0.0.0', '--port', '8080',
             '--n-gpu-layers', str(profile['gpu_layers']),
             *([] if is_ik else ['--fit', 'off']),
+            *([] if is_ik or has_lv else ['-lv', '4']),
             *explicit_perf_flags(profile),
-            *profile.get('default_engine_flags', []), *profile.get('engine_flags', [])]
+            *extra_cfg_flags]
     configurations = {name: {'name': name, 'args': ['--model', name, *args]} for name in models}
     write(output / 'environment.json', {'images': images, 'runtimes': runtimes, 'configurations': configurations,
                                         'harness': str(HARNESS / 'rocm_gguf.py'),
@@ -670,8 +686,15 @@ def run(job, output):
             climb(experiment, bench, configurations['baseline'], output, profile.get('quality_screen', True))
             return
         result = measure_screen(profile, lambda arm, label: experiment.measure(configurations[arm], label))
-        result.update(screening_tier='short' if short else 'full', same_build=same_build,
-                      reused_probe_sets=checkpoints.reused)
+        last_row = experiment.rows[-1] if experiment.rows else {}
+        result.update(
+            screening_tier='short' if short else 'full',
+            same_build=same_build,
+            reused_probe_sets=checkpoints.reused,
+            cohort_kind=profile.get('cohort_kind', 'strict_same_artifact'),
+            os_driver_abi=profile.get('os_driver_abi', 'linux-wsl2-rocm' if platform_kind == 'wsl' else platform_kind),
+            residency_class=last_row.get('residency_class', 'residency_unverified'),
+        )
         result['config']['requested_args'] = configurations['candidate']['args']
         write(output / 'performance.json', result)
         if profile.get('quality_screen', True):

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 from pathlib import Path
 import random
 import re
@@ -44,7 +46,11 @@ def corpus_sha256(path: str | Path) -> str:
 
 
 def parse_llama_perplexity_kld(output: str) -> dict[str, Any]:
-    """Parse llama-perplexity --kl-divergence output into structured quality metrics."""
+    """Parse llama-perplexity --kl-divergence output into structured quality metrics.
+
+    Handles both legacy `+/-` formatting and stock perplexity.cpp:1919,1986 colon-delimited
+    `Mean PPL(Q)/PPL(base) : X ± Y` and `Same top p: X ± Y %` output.
+    """
     res: dict[str, Any] = {
         'kld_mean': None,
         'kld_p99': None,
@@ -52,6 +58,8 @@ def parse_llama_perplexity_kld(output: str) -> dict[str, Any]:
         'ppl_base': None,
         'ppl_candidate': None,
         'ppl_ratio': None,
+        'completed_chunks': None,
+        'scored_positions': None,
     }
     if m := re.search(r'Mean\s+KLD:\s*([0-9.eE+-]+)', output, re.I):
         res['kld_mean'] = float(m.group(1))
@@ -59,7 +67,11 @@ def parse_llama_perplexity_kld(output: str) -> dict[str, Any]:
         res['kld_p99'] = float(m.group(1))
     elif m := re.search(r'p99\s*KLD[:=]\s*([0-9.eE+-]+)', output, re.I):
         res['kld_p99'] = float(m.group(1))
-    if m := re.search(r'Same\s+top\s+(?:p|1):\s*([0-9.]+)%', output, re.I):
+    if m := re.search(
+        r'Same\s+top\s+(?:p|1)\s*:\s*([0-9.]+)(?:\s*(?:±|\+/-)\s*[0-9.]+)?\s*%',
+        output,
+        re.I,
+    ):
         res['top1_agreement'] = round(float(m.group(1)) / 100.0, 6)
     if m := re.search(r'Final\s+estimate:\s*PPL\s*=\s*([0-9.]+)', output, re.I):
         res['ppl_candidate'] = float(m.group(1))
@@ -68,9 +80,20 @@ def parse_llama_perplexity_kld(output: str) -> dict[str, Any]:
     elif m := re.search(r'Mean\s+PPL\(Q\)\s*=\s*([0-9.]+).*?Mean\s+PPL\(base\)\s*=\s*([0-9.]+)', output, re.I | re.S):
         res['ppl_candidate'] = float(m.group(1))
         res['ppl_base'] = float(m.group(2))
-    if res['ppl_base'] and res['ppl_candidate'] and res['ppl_base'] > 0:
+    if m := re.search(r'Mean\s+PPL\(Q\)/PPL\(base\)\s*[:=]\s*([0-9.eE+-]+)', output, re.I):
+        res['ppl_ratio'] = round(float(m.group(1)), 6)
+    elif res['ppl_base'] and res['ppl_candidate'] and res['ppl_base'] > 0:
         res['ppl_ratio'] = round(res['ppl_candidate'] / res['ppl_base'], 6)
+    if m := re.search(r'Scored\s+positions\s*[:=]\s*(\d+)', output, re.I):
+        res['scored_positions'] = int(m.group(1))
+    chunk_nums = [int(c) for c in re.findall(r'^\s*(\d+)\s+[0-9.]+\s*(?:±|\+/-)', output, re.M)]
+    if chunk_nums:
+        res['completed_chunks'] = max(chunk_nums)
     return res
+
+
+def _is_finite_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
 
 def judge_kld(
@@ -78,21 +101,56 @@ def judge_kld(
     *,
     kld_mean_max: float = DEFAULT_KLD_MEAN_MAX,
     top1_drop_pp_max: float = DEFAULT_TOP1_DROP_PP_MAX,
+    ppl_ratio_max: float | None = None,
     baseline_top1: float = 1.0,
+    require_complete: bool = False,
+    mandatory_metrics: tuple[str, ...] = ('kld_mean', 'top1_agreement'),
+    expected_scored_positions: int | None = None,
+    expected_scored_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     reasons: list[str] = []
+    completeness_errors: list[str] = []
+
+    for key in mandatory_metrics:
+        if not _is_finite_num(metrics.get(key)):
+            completeness_errors.append(f'missing or non-finite mandatory metric: {key}')
+    if expected_scored_positions is not None:
+        obs_pos = metrics.get('scored_positions')
+        if obs_pos != expected_scored_positions:
+            completeness_errors.append(
+                f'scored_positions {obs_pos} != expected {expected_scored_positions}'
+            )
+    if expected_scored_manifest_sha256 is not None:
+        obs_sha = metrics.get('scored_manifest_sha256')
+        if obs_sha != expected_scored_manifest_sha256:
+            completeness_errors.append('scored_manifest_sha256 mismatch or missing')
+
     kld_m = metrics.get('kld_mean')
     top1 = metrics.get('top1_agreement')
-    if kld_m is not None and kld_m > kld_mean_max:
-        reasons.append(f'mean KLD {kld_m:.5f} > {kld_mean_max:.5f}')
-    if top1 is not None:
-        drop_pp = (baseline_top1 - top1) * 100.0
+    ppl_ratio = metrics.get('ppl_ratio')
+    if _is_finite_num(kld_m) and float(kld_m) > kld_mean_max:
+        reasons.append(f'mean KLD {float(kld_m):.5f} > {kld_mean_max:.5f}')
+    if _is_finite_num(top1):
+        drop_pp = (baseline_top1 - float(top1)) * 100.0
         if drop_pp > top1_drop_pp_max:
             reasons.append(f'top-1 agreement dropped {drop_pp:.2f}pp > {top1_drop_pp_max:.2f}pp')
+    if ppl_ratio_max is not None and _is_finite_num(ppl_ratio) and float(ppl_ratio) > ppl_ratio_max:
+        reasons.append(f'PPL ratio {float(ppl_ratio):.5f} > {ppl_ratio_max:.5f}')
+
+    complete = not completeness_errors
+    if require_complete and not complete:
+        reasons.extend(completeness_errors)
+
+    thresholds: dict[str, Any] = {'kld_mean_max': kld_mean_max, 'top1_drop_pp_max': top1_drop_pp_max}
+    if ppl_ratio_max is not None:
+        thresholds['ppl_ratio_max'] = ppl_ratio_max
     return {
         **metrics,
-        'thresholds': {'kld_mean_max': kld_mean_max, 'top1_drop_pp_max': top1_drop_pp_max},
+        'thresholds': thresholds,
+        'complete': complete,
+        'completeness_errors': completeness_errors,
         'regressed': bool(reasons),
+        'passed': complete and not reasons,
         'reasons': reasons,
     }
 
@@ -105,6 +163,12 @@ def run_kld_check(
     *,
     kld_mean_max: float = DEFAULT_KLD_MEAN_MAX,
     top1_drop_pp_max: float = DEFAULT_TOP1_DROP_PP_MAX,
+    ppl_ratio_max: float | None = None,
+    require_complete: bool = False,
+    mandatory_metrics: tuple[str, ...] = ('kld_mean', 'top1_agreement'),
+    expected_scored_positions: int | None = None,
+    expected_scored_manifest_sha256: str | None = None,
+    receipt_path: str | Path | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
     """Run llama-perplexity --kl-divergence-base then --kl-divergence via injectable runner."""
@@ -140,8 +204,28 @@ def run_kld_check(
         }
 
     parsed = parse_llama_perplexity_kld((p2.stdout or '') + '\n' + (p2.stderr or ''))
-    judged = judge_kld(parsed, kld_mean_max=kld_mean_max, top1_drop_pp_max=top1_drop_pp_max)
-    judged['status'] = 'measured'
+    if receipt_path is not None:
+        rp = Path(receipt_path)
+        if rp.is_file():
+            try:
+                receipt = json.loads(rp.read_text())
+                if isinstance(receipt, dict):
+                    for key in ('scored_positions', 'scored_manifest_sha256', 'completed_chunks'):
+                        if key in receipt and receipt[key] is not None:
+                            parsed[key] = receipt[key]
+            except (OSError, ValueError):
+                pass
+    judged = judge_kld(
+        parsed,
+        kld_mean_max=kld_mean_max,
+        top1_drop_pp_max=top1_drop_pp_max,
+        ppl_ratio_max=ppl_ratio_max,
+        require_complete=require_complete,
+        mandatory_metrics=mandatory_metrics,
+        expected_scored_positions=expected_scored_positions,
+        expected_scored_manifest_sha256=expected_scored_manifest_sha256,
+    )
+    judged['status'] = 'measured' if (judged['complete'] or not require_complete) else 'incomplete'
     judged['corpus_sha256'] = c_sha
     return judged
 
@@ -160,7 +244,10 @@ def compare_logprobs_nprobs(
     n_total = 0
     n_top1_same = 0
     abs_deltas: list[float] = []
+    truncated = len(baseline_steps) != len(candidate_steps)
     for b_seq, c_seq in zip(baseline_steps, candidate_steps):
+        if len(b_seq) != len(c_seq):
+            truncated = True
         for b_step, c_step in zip(b_seq, c_seq):
             b_top = b_step.get('top_logprobs') or []
             c_top = c_step.get('top_logprobs') or []
@@ -174,13 +261,16 @@ def compare_logprobs_nprobs(
             for tok in set(b_map) & set(c_map):
                 abs_deltas.append(abs(b_map[tok] - c_map[tok]))
     if n_total == 0:
-        return {'status': 'unavailable', 'reason': 'no comparable n_probs steps'}
+        return {'status': 'unavailable', 'tier': 'diagnostic_only', 'tier2_eligible': False, 'reason': 'no comparable n_probs steps'}
     top1 = n_top1_same / n_total
     drop_pp = (1.0 - top1) * 100.0
     mean_d = statistics.mean(abs_deltas) if abs_deltas else 0.0
     p95_d = sorted(abs_deltas)[int(0.95 * (len(abs_deltas) - 1))] if abs_deltas else 0.0
     return {
-        'status': 'measured',
+        'status': 'measured' if not truncated else 'incomplete',
+        'tier': 'diagnostic_only',
+        'tier2_eligible': False,
+        'truncated': truncated,
         'steps_compared': n_total,
         'top1_agreement': round(top1, 6),
         'mean_abs_delta_logprob': round(mean_d, 6),
@@ -229,15 +319,36 @@ def build_niah_prompt(
     return prompt, code
 
 
+def niah_lengths_for_ctx(allocated_ctx: int) -> list[int]:
+    """Return tier-specific NIAH prompt lengths leaving >=64 tokens decode headroom."""
+    if allocated_ctx <= 36864:
+        return [8192, 32768]
+    if allocated_ctx <= 65536:
+        return [8192, 32768, 64512]
+    return [8192, 32768, 65536, 128000]
+
+
+def normalize_niah_answer(text: str) -> str:
+    """Normalize a NIAH answer for strict exact code comparison."""
+    cleaned = re.sub(r'^[\s`"\'.,:;!?()\[\]]+|[\s`"\'.,:;!?()\[\]]+$', '', str(text or ''))
+    return cleaned.strip().upper()
+
+
 def run_niah_matrix(
     query_fn: Callable[[str], str],
     suite: dict[str, Any],
     *,
     seed: int = 1337,
+    exact_match: bool = False,
+    tokenize_fn: Callable[[str], list[int]] | None = None,
+    allocated_ctx: int | None = None,
 ) -> list[dict[str, Any]]:
     """Execute suites/niah.toml across depths x context_lengths."""
     depths = [float(d) for d in suite.get('depths', [0.1, 0.5, 0.9])]
-    lengths = [int(l) for l in suite.get('context_lengths', [8192, 32768])]
+    if allocated_ctx is not None:
+        lengths = niah_lengths_for_ctx(allocated_ctx)
+    else:
+        lengths = [int(l) for l in suite.get('context_lengths', [8192, 32768])]
     needle_tpl = suite.get('needle_template', 'The secret project verification code is {code}.')
     question = suite.get('question', 'What is the secret project verification code? Reply with only the code.')
     rows: list[dict[str, Any]] = []
@@ -246,13 +357,21 @@ def run_niah_matrix(
             prompt, code = build_niah_prompt(
                 length, depth, needle_template=needle_tpl, question=question, seed=seed
             )
+            actual_tokens: int | None = None
+            if tokenize_fn is not None:
+                actual_tokens = len(tokenize_fn(prompt))
             answer = str(query_fn(prompt) or '')
-            passed = code in answer
+            if exact_match:
+                passed = normalize_niah_answer(answer) == code.upper()
+            else:
+                passed = code in answer
             rows.append({
                 'length': length,
+                'actual_tokens': actual_tokens,
                 'depth': depth,
                 'expected': code,
                 'observed': answer.strip()[:64],
+                'exact_match': exact_match,
                 'passed': passed,
             })
     return rows

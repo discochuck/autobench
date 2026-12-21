@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from autobench import SHA, write
 from harness.screen import measure_screen
-from autobench_stats import reps_for_length
+from autobench_stats import reps_for_length, reps_for_suite
 from harness import bench_prompts, rocm_gguf
 
 REPO = 'RustingStudio/RustingStrata'
@@ -154,6 +154,8 @@ def stream_chat(base, model_id, prompt_text, max_tokens, watch):
     pieces = []
     usage = {}
     timings = {}
+    finish_reason = None
+    event_times = []
     with rocm_gguf.open_watched_request(watch, base + '/v1/chat/completions', json.dumps(payload).encode(),
                                         {'Content-Type': 'application/json'}, timeout=1800) as resp:
         for raw in resp:
@@ -171,18 +173,28 @@ def stream_chat(base, model_id, prompt_text, max_tokens, watch):
             if ev.get('timings'):
                 timings = ev['timings']
             for choice in ev.get('choices') or []:
+                if choice.get('finish_reason'):
+                    finish_reason = choice['finish_reason']
                 delta = choice.get('delta') or {}
                 text = (delta.get('content') or '') + (delta.get('reasoning_content') or '')
                 if text:
+                    now = time.monotonic()
                     if first is None:
-                        first = time.monotonic() - start
+                        first = now - start
+                    event_times.append(now)
                     pieces.append(text)
     watch.check()
     wall = time.monotonic() - start
     if first is None:
         first = wall
+    chunk_gaps = [b - a for a, b in zip(event_times, event_times[1:])]
+    chunk_gap_p95 = sorted(chunk_gaps)[int(0.95 * (len(chunk_gaps) - 1))] if chunk_gaps else None
     prompt_n = timings.get('prompt_n') or usage.get('prompt_tokens') or 0
-    cached_n = (usage.get('prompt_tokens_details') or {}).get('cached_tokens', 0) or timings.get('cache_n', 0)
+    raw_cached = (usage.get('prompt_tokens_details') or {}).get('cached_tokens')
+    if raw_cached is None:
+        raw_cached = timings.get('cache_n')
+    cache_provenance = 'observed' if raw_cached is not None else 'unknown'
+    cached_n = int(raw_cached) if raw_cached is not None else None
     pred_n = timings.get('predicted_n') or usage.get('completion_tokens') or 0
     prompt_ms = timings.get('prompt_ms') or (first * 1000.0)
     pred_ms = timings.get('predicted_ms') or max(1.0, (wall - first) * 1000.0)
@@ -195,17 +207,26 @@ def stream_chat(base, model_id, prompt_text, max_tokens, watch):
     return {
         'text': ''.join(pieces),
         'ttft_s': first,
+        'chunk_gap_p95_s': chunk_gap_p95,
         'wall_s': wall,
+        'finish_reason': finish_reason,
         'sources': {'prefill': 'server' if timings.get('prompt_per_second') or timings.get('prompt_ms') else 'client_estimate',
-                    'decode': 'server' if timings.get('predicted_per_second') or timings.get('predicted_ms') else 'client_estimate'},
+                    'decode': 'server' if timings.get('predicted_per_second') or timings.get('predicted_ms') else 'client_estimate',
+                    'ttft': 'client_streaming_ttft',
+                    'chunk_gap_p95': 'client_chunk_gap'},
         'timings': {
             'prompt_n': int(prompt_n),
-            'cache_n': int(cached_n),
+            'cache_n': cached_n,
+            'cache_n_provenance': cache_provenance,
             'prompt_ms': float(prompt_ms),
             'prompt_per_second': float(prompt_tps),
             'predicted_n': int(pred_n),
+            'decode_tokens_counted': max(1, int(pred_n) - 1),
+            'decode_ms': float(pred_ms),
+            'decode_formula': 'n_minus_1',
             'predicted_ms': float(pred_ms),
             'predicted_per_second': float(pred_tps),
+            'finish_reason': finish_reason,
         },
     }
 
@@ -336,7 +357,11 @@ def run(job, output):
 
             prefills = {}
             for length in prefill_lengths:
-                warmups, reps = reps_for_length(length)
+                warmups, reps = reps_for_suite(
+                    length,
+                    suite_revision=profile.get('suite_revision'),
+                    repeats=profile.get('prefill_repeats'),
+                )
                 for _ in range(warmups):
                     warm_prompt, _, _ = build_exact_prompt(base_url, length, seed=length + 1000)
                     stream_chat(base_url, model_id, warm_prompt, 4, watch)
@@ -344,8 +369,11 @@ def run(job, output):
                 for rep in range(reps):
                     prompt_text, _, _ = build_exact_prompt(base_url, length, seed=length + rep + 1)
                     row = stream_chat(base_url, model_id, prompt_text, context_decode_tokens, watch)
-                    if row['timings']['cache_n'] != 0:
-                        raise RuntimeError(f'Unexpected prompt cache reuse in {length}-token probe')
+                    c_n = row['timings'].get('cache_n')
+                    if c_n is not None and c_n != 0:
+                        raise RuntimeError(f'Unexpected prompt cache reuse ({c_n}) in {length}-token probe')
+                    if profile.get('strict_parity') and c_n is None:
+                        raise RuntimeError(f'RustingStrata omitted cache_n/cached_tokens under strict_parity at {length}')
                     probes.append(row)
                 summary_timings = {
                     'prompt_per_second': statistics.median(r['timings']['prompt_per_second'] for r in probes),
@@ -410,7 +438,18 @@ def run(job, output):
             quality[role] = {'status': 'not_measured', 'retrieval': q_row['retrieval']}
         write(output / 'quality.json', quality)
 
-        result.update(quality=quality, same_build=same_build)
+        kv_flag = None
+        for idx, tok in enumerate(extra_flags):
+            if tok == '--kv' and idx + 1 < len(extra_flags):
+                kv_val = str(extra_flags[idx + 1]).lower()
+                kv_flag = 'f16' if kv_val in ('f16', 'fp16') else f'rustingstrata_{kv_val}'
+        result.update(
+            quality=quality,
+            same_build=same_build,
+            cohort_kind='approximate_text_api',
+            os_driver_abi='linux-wsl2-rocm',
+            kv_encoding=kv_flag,
+        )
         write(output / 'result.json', result)
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)

@@ -1,5 +1,5 @@
 name = "coding-quick"
-description = "Fast regression screen covering Python, TypeScript, and SQL repair prompts."
+description = "Fast substring smoke tests covering Python and SQL repair prompts (not a full functional coding benchmark)."
 kind = "quality"
 repeats = 2
 max_tokens = 512

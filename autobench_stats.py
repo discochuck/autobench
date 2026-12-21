@@ -236,11 +236,28 @@ def abba_design(blocks: int = 2, *, seed: int | None = None, cap: int = 6) -> di
     }
 
 
+SUITE_REVISION_DEFAULT = '2026.12-r2'
+
+
 def reps_for_length(length: int | None) -> tuple[int, int]:
-    """Return (warmup_reps, measured_reps) for a context length. Never drops warmup or goes to 1 rep."""
+    """Return (warmup_reps, measured_reps) for legacy default policy. Never drops warmup or goes to 1 rep."""
     if length is not None and length >= 65536:
         return 1, 2
     return 1, 3
+
+
+def reps_for_suite(
+    length: int | None,
+    *,
+    suite_revision: str | None = None,
+    repeats: int | None = None,
+) -> tuple[int, int]:
+    """Pin one explicit repeat policy per suite revision (2026.12-r2: 1 warmup + 3 repeats at all lengths)."""
+    if repeats is not None:
+        return 1, max(2, int(repeats))
+    if suite_revision == SUITE_REVISION_DEFAULT:
+        return 1, 3
+    return reps_for_length(length)
 
 
 def compute_mde(sigma_launch: float, k_blocks: int, *, alpha: float = ALPHA_DEFAULT, power: float = POWER_DEFAULT) -> float:
@@ -270,9 +287,33 @@ class NoiseRegistry:
     def fingerprint_hash(fp: dict[str, Any]) -> str:
         relevant = {
             k: fp.get(k)
-            for k in ('platform_kind', 'os_build', 'driver_version', 'gpu_name', 'image_digest', 'kernel')
+            for k in (
+                'platform_kind',
+                'os_build',
+                'driver_version',
+                'gpu_name',
+                'image_digest',
+                'kernel',
+            )
         }
         return hashlib.sha256(json.dumps(relevant, sort_keys=True).encode()).hexdigest()[:16]
+
+    @staticmethod
+    def contract_namespace(
+        *,
+        profile_id: str | None = None,
+        contract_hash: str | None = None,
+        aa_build_sha: str | None = None,
+    ) -> str:
+        """Build a stable namespace suffix isolating A/A calibration across profiles, contracts, and builds."""
+        parts = []
+        if profile_id:
+            parts.append(f'pid={profile_id}')
+        if contract_hash:
+            parts.append(f'cfg={contract_hash}')
+        if aa_build_sha:
+            parts.append(f'aa={aa_build_sha[:12]}')
+        return '|'.join(parts)
 
     @staticmethod
     def make_key(host_fp: str, engine: str, model_sha: str, metric: str, length: int | None) -> str:

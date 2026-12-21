@@ -8,3 +8,4 @@ max_tokens = 256
 id = "json/strict_object"
 prompt = 'Return ONLY valid JSON matching {"status":"ok","items":[1,2,3]} with no markdown fences.'
 expect_json = true
+expect_json_value = { status = "ok", items = [1, 2, 3] }

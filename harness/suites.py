@@ -9,6 +9,21 @@ from typing import Any, Callable
 from harness.quality import run_niah_matrix
 
 
+def _json_equal_typed(actual: Any, expected: Any) -> bool:
+    """Type-aware JSON structural equality (rejects bool in place of int, since True == 1 in Python)."""
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        if set(actual.keys()) != set(expected.keys()):
+            return False
+        return all(_json_equal_typed(actual[k], expected[k]) for k in expected)
+    if isinstance(expected, list):
+        if len(actual) != len(expected):
+            return False
+        return all(_json_equal_typed(a, b) for a, b in zip(actual, expected))
+    return actual == expected
+
+
 def execute_suite(
     suite: dict[str, Any],
     *,
@@ -52,11 +67,14 @@ def execute_suite(
                 ok = True
                 if expect_sub := case.get('expect_substring'):
                     ok = ok and (expect_sub in text)
-                if case.get('expect_json'):
+                if case.get('expect_json') or 'expect_json_value' in case:
                     try:
-                        json.loads(text.strip())
+                        parsed = json.loads(text.strip())
                     except ValueError:
                         ok = False
+                    else:
+                        if 'expect_json_value' in case:
+                            ok = ok and _json_equal_typed(parsed, case['expect_json_value'])
                 rep_passes.append(ok)
             results.append({
                 'id': cid,

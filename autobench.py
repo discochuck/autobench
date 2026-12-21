@@ -489,10 +489,48 @@ def observe(db, key, releases, config):
                             old_job.get('release', {}).get('revision')
                             == old_job.get('profile', {}).get('baseline', {}).get('revision')
                         )
-                        if (not old_is_baseline and old_job.get('source') == key
-                                and old_job.get('profile', {}).get('command') == profile.get('command')):
+                        if (not old_is_baseline
+                                and _profile_supersession_key(old_job.get('source'), old_job.get('profile'))
+                                == _profile_supersession_key(key, profile)):
                             db.execute("UPDATE jobs SET state='skipped', updated=? WHERE id=?",
                                        (time.time(), old_id))
+
+
+def _profile_supersession_key(job_source, profile):
+    """Stable per-profile isolation key for latest_only supersession and bisect."""
+    profile = profile or {}
+    if pid := profile.get('profile_id'):
+        return (job_source, 'profile_id', str(pid))
+    return (
+        job_source,
+        'legacy',
+        tuple(profile.get('command') or ()),
+        str(profile.get('fixture') or profile.get('model_file') or ''),
+        profile.get('context_size'),
+    )
+
+
+def _select_runnable_profile(config, query):
+    """Select one runnable profile by exact profile_id first, then unambiguous watch/source match."""
+    runnable = [p for p in config.get('profiles', []) if p.get('command')]
+    q = str(query).casefold()
+    exact = [p for p in runnable if str(p.get('profile_id') or '').casefold() == q]
+    if len(exact) == 1:
+        return exact[0]
+    matches = [
+        p for p in runnable
+        if q in str(p.get('profile_id') or '').casefold()
+        or q in (p.get('watch') or p['source']).casefold()
+    ]
+    if not matches:
+        raise SystemExit(f'No runnable profile matches {query!r}')
+    if len(matches) > 1:
+        names = ', '.join(
+            p.get('profile_id') or p.get('watch') or p['source']
+            for p in matches
+        )
+        raise SystemExit(f'Multiple profiles match {query!r}: {names}')
+    return matches[0]
 
 
 def poll(db, config, inventory):
@@ -1062,8 +1100,14 @@ def run_job(db, state, gpu=None, *, pause_server=False):
             lines.extend(['', '[Release verdict](VERDICT.md) · [Forest plot](verdict.svg) · [HTML report](report.html) · [Recipe](recipe.json)'])
             summary_rows = recipe.get('summary') or []
             if summary_rows and summary['status'] not in ('failed', 'deferred', 'invalid', 'blocked'):
-                safe_src = re.sub(r'[^a-zA-Z0-9._-]+', '_', str(job.get('source', 'unknown')))
-                hist = ProfileHistory(state / 'history' / f'{safe_src}.json')
+                from harness.screen import comparison_contract_hash
+                pid = profile.get('profile_id')
+                hist_key = pid or str(job.get('source', 'unknown'))
+                safe_key = re.sub(r'[^a-zA-Z0-9._-]+', '_', hist_key)
+                contract_hash = (summary.get('result') or {}).get('comparison_contract_hash') or comparison_contract_hash(
+                    profile, summary.get('result'), summary.get('environment')
+                )
+                hist = ProfileHistory(state / 'history' / f'{safe_key}.json')
                 ratios = {
                     f"{r['metric']}@{r['length']}" if r.get('length') else r['metric']: r['ratio']
                     for r in summary_rows if isinstance(r.get('ratio'), (int, float))
@@ -1081,6 +1125,8 @@ def run_job(db, state, gpu=None, *, pause_server=False):
                         metrics_ratio_vs_anchor=ratios,
                         metrics_ci_vs_anchor=cis,
                         verdict=summary['status'],
+                        profile_id=pid,
+                        comparison_contract_hash=contract_hash,
                     )
                     hist.save()
         except (OSError, ValueError, KeyError, TypeError, HonestyViolationError) as error:
@@ -1781,15 +1827,7 @@ def cmd_retry(db, args):
 
 
 def cmd_enqueue(db, config, args):
-    runnable = [p for p in config.get('profiles', []) if p.get('command')]
-    query = args.profile.casefold()
-    matches = [p for p in runnable if query in (p.get('watch') or p['source']).casefold()]
-    if not matches:
-        raise SystemExit(f'No runnable profile matches {args.profile!r}')
-    if len(matches) > 1:
-        names = ', '.join(p.get('watch') or p['source'] for p in matches)
-        raise SystemExit(f'Multiple profiles match {args.profile!r}: {names}')
-    profile = matches[0]
+    profile = _select_runnable_profile(config, args.profile)
     source_key = profile.get('watch')
     rows = db.execute('SELECT source, identity, payload FROM releases').fetchall()
     matching_releases = [
@@ -1841,13 +1879,14 @@ def plan_bisect_step(db, job, status, *, max_steps=None, commit_lister=None):
     bad_rev = (job.get('release') or {}).get('revision')
     good_rev = bisect_meta.get('good') or (profile.get('baseline') or {}).get('revision')
 
-    # Gather skipped releases for this source/command in chronological order
+    # Gather skipped releases for this source/profile in chronological order
+    target_key = _profile_supersession_key(source, profile)
     skipped = []
     for jid, payload, jstate, updated in db.execute(
         "SELECT id, payload, state, updated FROM jobs WHERE state = 'skipped' ORDER BY updated ASC"
     ).fetchall():
         row_job = json.loads(payload)
-        if row_job.get('source') == source and (row_job.get('profile') or {}).get('command') == command:
+        if _profile_supersession_key(row_job.get('source'), row_job.get('profile')) == target_key:
             rev = (row_job.get('release') or {}).get('revision')
             if rev and rev not in (good_rev, bad_rev):
                 skipped.append((jid, row_job))
@@ -2033,15 +2072,8 @@ def _execute_ab(args, state_dir, model_path, out_dir, runner, lease_factory):
 
 def cmd_calibrate(db, config, args):
     """Queue an A/A baseline calibration job to populate/refresh noise-registry.json."""
-    runnable = [p for p in config.get('profiles', []) if p.get('command')]
-    query = args.profile.casefold()
-    matches = [p for p in runnable if query in (p.get('watch') or p['source']).casefold()]
-    if not matches:
-        raise SystemExit(f'No runnable profile matches {args.profile!r}')
-    if len(matches) > 1:
-        names = ', '.join(p.get('watch') or p['source'] for p in matches)
-        raise SystemExit(f'Multiple profiles match {args.profile!r}: {names}')
-    profile = dict(matches[0], calibrate=True, blocks=max(2, int(args.blocks)))
+    matched = _select_runnable_profile(config, args.profile)
+    profile = dict(matched, calibrate=True, blocks=max(2, int(args.blocks)))
     source_key = profile.get('watch')
     if not source_key:
         raise SystemExit('Profile lacks a concrete watch key for calibration')

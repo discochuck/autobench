@@ -27,7 +27,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from autobench import write
 from benchmark_workloads import judge_gguf_screen
-from harness import rocm_gguf
+from autobench_stats import reps_for_suite
+from harness import bench_prompts, rocm_gguf
+from harness.effective_config import parse_effective_config_with_provenance
+from harness.screen import measure_screen
 
 ROUTER = os.environ.get('AUTOBENCH_ROUTER_CONTAINER', '')
 SENSOR_IMAGE = 'sha256:ae608f9d76101704c6b0f0e5f915c2f3ccacde71feb584e1ead6d3076fcf203c'
@@ -203,13 +206,13 @@ def prepare(job: dict, run_dir: Path) -> None:
     })
 
 
-def _windows_env(ctx: int, models_win: str) -> dict[str, str]:
+def _windows_env(ctx: int, models_win: str, kv_cache_type: str = 'f16') -> dict[str, str]:
     env = dict(os.environ)
     env.update({
         'OLLAMA_HOST': f'127.0.0.1:{PORT}',
         'OLLAMA_MODELS': models_win,
         'OLLAMA_FLASH_ATTENTION': '1',
-        'OLLAMA_KV_CACHE_TYPE': 'q4_0',
+        'OLLAMA_KV_CACHE_TYPE': str(kv_cache_type),
         'OLLAMA_CONTEXT_LENGTH': str(ctx),
         'OLLAMA_VULKAN': '0',
         'WSLENV': ':'.join([
@@ -257,7 +260,10 @@ def _wait_for_gpu_load(watch, start, idle_mib, log_path):
 
 def _measure_arm(staging: dict, target_key: str, fixture: Path, ctx: int, prefill_lengths: list[int],
                  decode_tokens: int, watch: rocm_gguf.Watch, label: str, run_dir: Path,
-                 gpu: str | None = None) -> dict:
+                 gpu: str | None = None, *, kv_cache_type: str = 'f16',
+                 prefill_repeats: int | None = None, prefill_warmups: int = 0,
+                 suite_revision: str | None = None, short_decode_tokens: int = 32,
+                 use_bench_prompts: bool = False, strict_counts: bool = False) -> dict:
     mode = staging.get('mode', 'docker-rocm')
     log_path = run_dir / f'server-{label}.log'
     proc = None
@@ -286,7 +292,7 @@ def _measure_arm(staging: dict, target_key: str, fixture: Path, ctx: int, prefil
             exe = Path(staging[f'{target_key}_exe'])
             models_dir = WIN_CACHE_ROOT / 'models'
             models_dir.mkdir(parents=True, exist_ok=True)
-            env = _windows_env(ctx, _win_path(models_dir))
+            env = _windows_env(ctx, _win_path(models_dir), kv_cache_type=kv_cache_type)
             proc = _start_windows_server(exe, env, log_path)
         else:
             image = staging[f'{target_key}_image']
@@ -299,7 +305,7 @@ def _measure_arm(staging: dict, target_key: str, fixture: Path, ctx: int, prefil
                 '--device', '/dev/kfd', '--device', '/dev/dri',
                 '-p', f'127.0.0.1:{PORT}:11434',
                 '-e', 'OLLAMA_FLASH_ATTENTION=1',
-                '-e', 'OLLAMA_KV_CACHE_TYPE=q4_0',
+                '-e', f'OLLAMA_KV_CACHE_TYPE={kv_cache_type}',
                 '-e', f'OLLAMA_CONTEXT_LENGTH={ctx}',
                 '-v', f'{fixture.parent}:/weights:ro',
                 image,
@@ -359,16 +365,21 @@ def _measure_arm(staging: dict, target_key: str, fixture: Path, ctx: int, prefil
         _wait_for_gpu_load(watch, mem_start, idle_mib, log_path)
 
         # Each arm starts a fresh server. Vary prefixes within an arm only.
-        short_ttfts, short_decs = [], []
-        for idx in range(1, 5):
+        short_prompt_eval_s, short_decs = [], []
+        short_prompts = (
+            [f'[sample-{idx}] {p}' for idx, p in enumerate(bench_prompts.PROMPTS[:4], 1)]
+            if use_bench_prompts
+            else [f'[sample-{idx}] Reply with one word: ready' for idx in range(1, 5)]
+        )
+        for idx, s_prompt in enumerate(short_prompts, 1):
             r = request('/api/generate', {
-                'model': 'bench-model', 'prompt': f'[sample-{idx}] Reply with one word: ready', 'stream': False,
-                'options': {'num_predict': 32, 'temperature': 0, 'seed': 42, 'num_ctx': ctx},
+                'model': 'bench-model', 'prompt': s_prompt, 'stream': False, 'think': False,
+                'options': {'num_predict': short_decode_tokens, 'temperature': 0, 'top_k': 1, 'seed': 42, 'num_ctx': ctx},
             }, timeout=180)
             pe_ns = r.get('prompt_eval_duration') or 1
             ev_n = r.get('eval_count') or 0
             ev_ns = r.get('eval_duration') or 1
-            short_ttfts.append(pe_ns / 1e9)
+            short_prompt_eval_s.append(pe_ns / 1e9)
             if ev_n > 0:
                 tps = ev_n / (ev_ns / 1e9)
                 short_decs.append(tps)
@@ -377,36 +388,110 @@ def _measure_arm(staging: dict, target_key: str, fixture: Path, ctx: int, prefil
         prefills = {}
         base_text = 'The quick brown fox jumps over the lazy dog. ' * 20000
         for length in prefill_lengths:
-            prompt = f'[cold-{length}] ' + base_text[:int(length * 4.45)] + '\nAnswer with one word: OK'
-            r = request('/api/generate', {
-                'model': 'bench-model', 'prompt': prompt, 'stream': False,
-                'options': {'num_predict': decode_tokens, 'temperature': 0, 'seed': 42, 'num_ctx': ctx},
-            }, timeout=600)
-            pe_n = r.get('prompt_eval_count') or length
-            pe_ns = r.get('prompt_eval_duration') or 1
-            ev_n = r.get('eval_count') or 1
-            ev_ns = r.get('eval_duration') or 1
-            pp_tps = pe_n / (pe_ns / 1e9)
-            tg_tps = ev_n / (ev_ns / 1e9)
-            print(f'PREFILL {label} {length} pp={pp_tps:.1f} tg={tg_tps:.1f}', flush=True)
-            timings = {
-                'prompt_n': pe_n, 'prompt_ms': pe_ns / 1e6, 'prompt_per_second': pp_tps,
-                'predicted_n': ev_n, 'predicted_ms': ev_ns / 1e6, 'predicted_per_second': tg_tps,
-            }
+            if prefill_repeats is not None or suite_revision is not None:
+                warmups, reps = reps_for_suite(length, suite_revision=suite_revision, repeats=prefill_repeats)
+            else:
+                warmups, reps = prefill_warmups, 1
+
+            def _make_prompt(tag: str) -> str:
+                if use_bench_prompts:
+                    doc, _ = bench_prompts.document(length, seed=length + hash(tag) % 997, needles=1)
+                    return f'[{tag}] {doc}'
+                return f'[{tag}] ' + base_text[:int(length * 4.45)] + '\nAnswer with one word: OK'
+
+            for w in range(warmups):
+                request('/api/generate', {
+                    'model': 'bench-model', 'prompt': _make_prompt(f'warm-{length}-{w}'), 'stream': False, 'think': False,
+                    'options': {'num_predict': 4, 'temperature': 0, 'top_k': 1, 'seed': 42, 'num_ctx': ctx},
+                }, timeout=600)
+
+            probes = []
+            for rep in range(reps):
+                tag = f'cold-{length}' if reps == 1 else f'cold-{length}-r{rep + 1}'
+                prompt = _make_prompt(tag)
+                r = request('/api/generate', {
+                    'model': 'bench-model', 'prompt': prompt, 'stream': False, 'think': False,
+                    'options': {'num_predict': decode_tokens, 'temperature': 0, 'top_k': 1, 'seed': 42, 'num_ctx': ctx},
+                }, timeout=600)
+                raw_pe_n = r.get('prompt_eval_count')
+                if raw_pe_n is None:
+                    if strict_counts:
+                        raise RuntimeError(f'Ollama response missing prompt_eval_count at target {length}')
+                    pe_n = length
+                    prompt_n_provenance = 'missing'
+                else:
+                    pe_n = int(raw_pe_n)
+                    prompt_n_provenance = 'observed'
+                pe_ns = r.get('prompt_eval_duration') or 1
+                raw_ev_n = r.get('eval_count')
+                if raw_ev_n is None and strict_counts:
+                    raise RuntimeError(f'Ollama response missing eval_count at target {length}')
+                ev_n = int(raw_ev_n) if raw_ev_n is not None else 1
+                ev_ns = r.get('eval_duration') or 1
+                pp_tps = pe_n / (pe_ns / 1e9)
+                tg_tps = ev_n / (ev_ns / 1e9)
+                print(f'PREFILL {label} {length} pp={pp_tps:.1f} tg={tg_tps:.1f}', flush=True)
+                timings = {
+                    'prompt_n': pe_n,
+                    'prompt_n_provenance': prompt_n_provenance,
+                    'cache_n': 0 if not strict_counts else None,
+                    'cache_n_provenance': 'unreported_by_ollama',
+                    'prompt_ms': pe_ns / 1e6,
+                    'prompt_per_second': pp_tps,
+                    'predicted_n': ev_n,
+                    'decode_tokens_counted': ev_n,
+                    'decode_ms': ev_ns / 1e6,
+                    'decode_formula': 'n',
+                    'predicted_ms': ev_ns / 1e6,
+                    'predicted_per_second': tg_tps,
+                    'finish_reason': r.get('done_reason'),
+                }
+                probes.append({
+                    'timings': timings,
+                    'prompt_eval_s': pe_ns / 1e9,
+                    'sources': {
+                        'prefill': 'server',
+                        'decode': 'server',
+                        'ttft': 'non_streaming_prompt_eval',
+                    },
+                })
+            med_pp = statistics.median(p['timings']['prompt_per_second'] for p in probes)
+            med_tg = statistics.median(p['timings']['predicted_per_second'] for p in probes)
+            med_pe_s = statistics.median(p['prompt_eval_s'] for p in probes)
             prefills[str(length)] = {
-                'timings': timings,
-                'prompt_tok_s': pp_tps,
-                'decode_tok_s': tg_tps,
-                'ttft_s': pe_ns / 1e9,
-                'samples': [{'timings': timings}],
+                'timings': {
+                    **probes[-1]['timings'],
+                    'prompt_per_second': med_pp,
+                    'predicted_per_second': med_tg,
+                },
+                'prompt_tok_s': med_pp,
+                'decode_tok_s': med_tg,
+                'prompt_eval_s': med_pe_s,
+                'samples': probes,
             }
 
         watch.check()
+        eff_bundle = None
+        if log_path.is_file():
+            try:
+                eff_bundle = parse_effective_config_with_provenance(
+                    {}, log_path.read_text(errors='ignore'), engine='ollama'
+                )
+            except OSError:
+                eff_bundle = None
         return {
             'label': label,
             'startup_s': startup_s,
             'c1_decode': statistics.median(short_decs) if short_decs else 0.0,
-            'ttft_short_s': statistics.median(short_ttfts) if short_ttfts else 0.0,
+            'ttft_short_s': statistics.median(short_prompt_eval_s) if short_prompt_eval_s else 0.0,
+            'ttft_timing_origin': 'non_streaming_prompt_eval',
+            'cohort_kind': 'approximate_text_api',
+            'os_driver_abi': 'windows-native-hip' if windows else 'linux-rocm-docker',
+            'kv_encoding': kv_cache_type,
+            'effective_config': eff_bundle['values'] if eff_bundle else None,
+            'effective_config_provenance': eff_bundle['provenance'] if eff_bundle else None,
+            'placement': eff_bundle['placement'] if eff_bundle else None,
+            'residency_class': eff_bundle['residency_class'] if eff_bundle else 'residency_unverified',
             'prefills': prefills,
             'memory': watch.summary(mem_start),
             'ok': True,
@@ -495,9 +580,24 @@ def run(job: dict, run_dir: Path) -> None:
             time.sleep(0.2)
         watch.check()
 
-        before = _measure_arm(staging, 'baseline', fixture, ctx, prefill_lengths, decode_tokens, watch, 'control-before', run_dir, gpu=gpu)
-        cand = _measure_arm(staging, 'candidate', fixture, ctx, prefill_lengths, decode_tokens, watch, 'candidate', run_dir, gpu=gpu)
-        after = _measure_arm(staging, 'baseline', fixture, ctx, prefill_lengths, decode_tokens, watch, 'control-after', run_dir, gpu=gpu)
+        kv_cache_type = str(profile.get('kv_cache_type') or profile.get('kv_encoding') or 'f16')
+        suite_revision = profile.get('suite_revision')
+        prefill_repeats = profile.get('prefill_repeats')
+        short_decode_tokens = int(profile.get('decode_tokens', 128 if suite_revision else 32))
+        use_bench = bool(profile.get('use_bench_prompts', bool(suite_revision)))
+
+        def _run_one(arm_key, lbl):
+            return _measure_arm(
+                staging, arm_key, fixture, ctx, prefill_lengths, decode_tokens, watch, lbl, run_dir,
+                gpu=gpu, kv_cache_type=kv_cache_type, prefill_repeats=prefill_repeats,
+                prefill_warmups=1 if suite_revision else 0, suite_revision=suite_revision,
+                short_decode_tokens=short_decode_tokens, use_bench_prompts=use_bench,
+                strict_counts=bool(profile.get('strict_counts', bool(suite_revision))),
+            )
+
+        before = _run_one('baseline', 'control-before')
+        cand = _run_one('candidate', 'candidate')
+        after = _run_one('baseline', 'control-after')
         watch.check()
         rows = [before, cand, after]
         with (run_dir / 'ledger.jsonl').open('w') as ledger:
@@ -529,6 +629,15 @@ def run(job: dict, run_dir: Path) -> None:
             'metrics': metrics,
             'reason': reason,
             'verdict_details': verdict_details,
+            'cohort_kind': 'approximate_text_api',
+            'os_driver_abi': 'windows-native-hip' if is_win_mode else 'linux-rocm-docker',
+            'kv_encoding': kv_cache_type,
+            'residency_class': cand.get('residency_class', 'residency_unverified'),
+            'config': {
+                'effective': cand.get('effective_config'),
+                'baseline_effective': before.get('effective_config'),
+                'effective_match': cand.get('effective_config') == before.get('effective_config'),
+            },
             'attempts': ['control-before', 'candidate', 'control-after'],
         })
     finally:

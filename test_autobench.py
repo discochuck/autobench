@@ -699,9 +699,13 @@ class TemplatesStagingAndGCTests(unittest.TestCase):
         d2, c2 = document(200, seed=7)
         self.assertEqual(d1, d2)
         self.assertEqual(c1, c2)
-        from adapters.benchmark_workloads import quality_suite_passed
-        self.assertTrue(quality_suite_passed({'status': 'not_measured', 'retrieval': [{'passed': True}]}))
-        self.assertFalse(quality_suite_passed({'status': 'not_measured', 'retrieval': [{'passed': False}]}))
+        from adapters.benchmark_workloads import quality_suite_passed, quality_suite_status
+        self.assertFalse(quality_suite_passed({'status': 'not_measured', 'retrieval': [{'passed': True}]}))
+        self.assertEqual(quality_suite_status({'status': 'not_measured', 'retrieval': [{'passed': True}]}), 'unverified')
+        self.assertEqual(quality_suite_status({'status': 'not_measured', 'retrieval': [{'passed': False}]}), 'failed')
+        self.assertFalse(quality_suite_passed({}))
+        self.assertFalse(quality_suite_passed({'status': 'measured', 'scored': 0, 'passed': 0}))
+        self.assertTrue(quality_suite_passed({'status': 'measured', 'scored': 2, 'passed': 2, 'retrieval': [{'passed': True}]}))
 
     def test_strata_feed_resolves_relative_and_absolute_urls(self):
         import importlib.util

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 import json
+import math
 from pathlib import Path
 import re
 import statistics
@@ -25,10 +26,17 @@ BENCHMARK_PROC_PATTERNS = ('vmmem', 'wsl', 'llama-server', 'strata', 'rustingstr
 KV_BYTES_PER_ELEM = {
     'f32': 4.0,
     'f16': 2.0,
+    'fp16': 2.0,
     'bf16': 2.0,
+    'fp8': 1.0,
+    'fp8_e4m3': 1.0,
+    'tf_q8_head128': 132.0 / 128.0,
     'q8_0': 34.0 / 32.0,
+    'ggml_q8_0': 34.0 / 32.0,
     'q4_0': 18.0 / 32.0,
+    'ggml_q4_0': 18.0 / 32.0,
     'q4_1': 20.0 / 32.0,
+    'ggml_q4_1': 20.0 / 32.0,
 }
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
@@ -48,18 +56,101 @@ def _percentile(values: list[float], frac: float) -> float:
     return s[lo] + (s[hi] - s[lo]) * (pos - lo)
 
 
-def estimate_kv_bytes(gguf_info: dict[str, Any], ctx: int, *, kv_type: str = 'f16') -> int:
-    """Estimate KV cache bytes for context `ctx` from GGUF inventory metadata."""
+def _meta_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, (list, tuple)):
+        for item in val:
+            if isinstance(item, (int, float)) and not isinstance(item, bool):
+                return int(item)
+        return default
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _per_layer_int(val: Any, layer_idx: int, default: int = 0) -> int:
+    if isinstance(val, (list, tuple)):
+        if 0 <= layer_idx < len(val):
+            return _meta_int(val[layer_idx], default)
+        return _meta_int(val[0], default) if val else default
+    return _meta_int(val, default)
+
+
+def estimate_kv_bytes(
+    gguf_info: dict[str, Any],
+    ctx: int,
+    *,
+    kv_type: str = 'f16',
+    swa_ring_margin: int = 0,
+) -> int:
+    """Estimate KV + recurrent/shortconv cache bytes for context `ctx` from GGUF inventory metadata.
+
+    Handles scalar and per-layer array head counts, looped logical visits (e.g. inkling2_loop),
+    sliding-window attention rings, and recurrent/shortconv state buffers.
+    """
     md = gguf_info.get('metadata') or {}
     arch = md.get('general.architecture', 'llama')
-    layers = len(gguf_info.get('full_attention_layers') or []) or int(md.get(f'{arch}.block_count', 0))
-    heads_kv = int(md.get(f'{arch}.attention.head_count_kv', md.get(f'{arch}.attention.head_count', 0)))
-    heads_q = max(1, int(md.get(f'{arch}.attention.head_count', 1)))
-    emb = int(md.get(f'{arch}.embedding_length', 0))
-    kd = int(md.get(f'{arch}.attention.key_length', emb // heads_q if emb else 0))
-    vd = int(md.get(f'{arch}.attention.value_length', kd))
+    block_count = _meta_int(md.get(f'{arch}.block_count'), 0)
+    full_layers = list(gguf_info.get('full_attention_layers') or [])
+
+    loop_count = max(1, _meta_int(md.get(f'{arch}.loop.count'), 1))
+    loop_start = _meta_int(md.get(f'{arch}.loop.start'), 0)
+    loop_end = _meta_int(md.get(f'{arch}.loop.end'), 0)
+    swa_pattern = md.get(f'{arch}.attention.sliding_window_pattern')
+    swa_window = _meta_int(md.get(f'{arch}.attention.sliding_window'), 0)
+
+    if loop_count > 1 and block_count > 0 and 0 <= loop_start < loop_end <= block_count:
+        visits = (
+            list(range(0, loop_start))
+            + list(range(loop_start, loop_end)) * loop_count
+            + list(range(loop_end, block_count))
+        )
+    elif isinstance(swa_pattern, (list, tuple)) and swa_pattern:
+        visits = list(range(len(swa_pattern)))
+    elif full_layers:
+        visits = list(full_layers)
+    else:
+        visits = list(range(block_count))
+
+    raw_heads_kv = md.get(f'{arch}.attention.head_count_kv', md.get(f'{arch}.attention.head_count', 0))
+    raw_heads_q = md.get(f'{arch}.attention.head_count', 1)
+    emb = _meta_int(md.get(f'{arch}.embedding_length'), 0)
+    raw_kd = md.get(f'{arch}.attention.key_length')
+    raw_vd = md.get(f'{arch}.attention.value_length')
+    raw_kd_swa = md.get(f'{arch}.attention.key_length_swa', raw_kd)
+    raw_vd_swa = md.get(f'{arch}.attention.value_length_swa', raw_vd)
     bpe = KV_BYTES_PER_ELEM.get(kv_type.lower(), 2.0)
-    return int(layers * heads_kv * (kd + vd) * bpe * ctx)
+
+    total_bytes = 0.0
+    for visit_idx, phys_layer in enumerate(visits):
+        is_swa = False
+        if isinstance(swa_pattern, (list, tuple)):
+            if 0 <= phys_layer < len(swa_pattern):
+                is_swa = bool(swa_pattern[phys_layer])
+            elif 0 <= visit_idx < len(swa_pattern):
+                is_swa = bool(swa_pattern[visit_idx])
+        heads_q = max(1, _per_layer_int(raw_heads_q, phys_layer, 1))
+        heads_kv = _per_layer_int(raw_heads_kv, phys_layer, 0)
+        default_dim = emb // heads_q if emb else 0
+        kd = _per_layer_int(raw_kd_swa if is_swa else raw_kd, phys_layer, default_dim)
+        vd = _per_layer_int(raw_vd_swa if is_swa else raw_vd, phys_layer, kd)
+        eff_ctx = min(ctx, swa_window + max(0, swa_ring_margin)) if (is_swa and swa_window > 0) else ctx
+        total_bytes += heads_kv * (kd + vd) * bpe * eff_ctx
+
+    # Add shortconv / SSM recurrent state buffers when declared in metadata.
+    l_cache = _meta_int(md.get(f'{arch}.shortconv.l_cache'), 0)
+    if l_cache > 0 and emb > 0:
+        total_bytes += len(visits) * emb * l_cache * 4.0
+    ssm_state = _meta_int(md.get(f'{arch}.ssm.state_size'), 0)
+    ssm_inner = _meta_int(md.get(f'{arch}.ssm.inner_size'), 0)
+    ssm_conv = _meta_int(md.get(f'{arch}.ssm.conv_kernel'), 0)
+    if ssm_state > 0 and ssm_inner > 0 and block_count > 0:
+        recurrent_layers = max(0, block_count - len(full_layers)) if full_layers else block_count
+        total_bytes += recurrent_layers * (ssm_inner * ssm_state + ssm_inner * max(0, ssm_conv - 1)) * 4.0
+
+    return int(total_bytes)
 
 
 def compute_reserve_mib(*, is_display: bool, foreign_peak_mib: float = 0.0) -> float:
@@ -77,13 +168,18 @@ def parse_wddm_counter_json(
     raw_json: str,
     *,
     pid_names: dict[int, str] | None = None,
+    adapter_luid: str | None = None,
+    bench_pids: set[int] | None = None,
 ) -> dict[str, Any]:
     """Parse PowerShell Get-Counter JSON payload into benchmark vs foreign GPU usage.
 
     Expected shape: list of {"Path": "...\\gpu process memory(pid_1234_...)\\dedicated usage", "CookedValue": float}
-    or {"CounterSamples": [...]}.
+    or {"CounterSamples": [...]}. When `adapter_luid` is provided, counters from other GPUs are ignored.
+    Missing or non-finite CookedValues are never silently treated as valid zeros.
     """
     pid_names = pid_names or {}
+    luid_filter = adapter_luid.lower() if adapter_luid else None
+    luid_prefix = luid_filter.removesuffix('_phys_0') if luid_filter else None
     data = json.loads(raw_json)
     samples = data.get('CounterSamples', data) if isinstance(data, dict) else data
     if not isinstance(samples, list):
@@ -93,14 +189,32 @@ def parse_wddm_counter_json(
     shared_by_pid: dict[int, float] = defaultdict(float)
     util3d_by_pid: dict[int, float] = defaultdict(float)
     adapter_dedicated_bytes = 0.0
+    has_adapter_dedicated = False
+    has_process_dedicated = False
+    has_process_shared = False
+    malformed_values = 0
 
     for item in samples:
         if not isinstance(item, dict):
             continue
         path = str(item.get('Path') or '').lower()
-        val = float(item.get('CookedValue') or 0.0)
+        if luid_prefix and luid_prefix not in path:
+            continue
+        raw_val = item.get('CookedValue')
+        if raw_val is None or isinstance(raw_val, bool):
+            malformed_values += 1
+            continue
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError):
+            malformed_values += 1
+            continue
+        if not math.isfinite(val):
+            malformed_values += 1
+            continue
         if 'gpu adapter memory' in path and 'dedicated usage' in path:
             adapter_dedicated_bytes += val
+            has_adapter_dedicated = True
             continue
         m_pid = re.search(r'pid_(\d+)', path)
         if not m_pid:
@@ -109,8 +223,10 @@ def parse_wddm_counter_json(
         if 'gpu process memory' in path:
             if 'dedicated usage' in path:
                 dedicated_by_pid[pid] += val
+                has_process_dedicated = True
             elif 'shared usage' in path:
                 shared_by_pid[pid] += val
+                has_process_shared = True
         elif 'gpu engine' in path and 'utilization percentage' in path:
             if 'engtype_3d' in path or 'engtype_videodecode' in path or 'engtype_copy' in path:
                 util3d_by_pid[pid] += val
@@ -120,6 +236,7 @@ def parse_wddm_counter_json(
     foreign_3d_util = 0.0
     bench_dedicated_mib = 0.0
     bench_shared_mib = 0.0
+    has_bench_shared = False
 
     all_pids = set(dedicated_by_pid) | set(shared_by_pid) | set(util3d_by_pid)
     for pid in sorted(all_pids):
@@ -127,9 +244,12 @@ def parse_wddm_counter_json(
         ded_mib = dedicated_by_pid.get(pid, 0.0) / MIB
         shr_mib = shared_by_pid.get(pid, 0.0) / MIB
         util = util3d_by_pid.get(pid, 0.0)
-        if is_benchmark_process(name):
+        is_bench = (pid in bench_pids) if bench_pids is not None else is_benchmark_process(name)
+        if is_bench:
             bench_dedicated_mib += ded_mib
-            bench_shared_mib += shr_mib
+            if pid in shared_by_pid:
+                bench_shared_mib += shr_mib
+                has_bench_shared = True
         else:
             foreign_dedicated_mib += ded_mib
             foreign_3d_util += util
@@ -143,13 +263,21 @@ def parse_wddm_counter_json(
                 })
 
     foreign_vram_by_process.sort(key=lambda r: r['dedicated_mib'], reverse=True)
+    valid_memory_sample = bool(has_adapter_dedicated and has_bench_shared)
     return {
         'time': time.time(),
-        'adapter_dedicated_mib': round(adapter_dedicated_bytes / MIB, 2),
+        'adapter_luid': adapter_luid,
+        'adapter_dedicated_mib': round(adapter_dedicated_bytes / MIB, 2) if has_adapter_dedicated else None,
         'foreign_dedicated_mib': round(foreign_dedicated_mib, 2),
         'foreign_3d_util_pct': round(foreign_3d_util, 2),
         'bench_dedicated_mib': round(bench_dedicated_mib, 2),
-        'bench_shared_mib': round(bench_shared_mib, 2),
+        'bench_shared_mib': round(bench_shared_mib, 2) if has_bench_shared else None,
+        'has_adapter_dedicated': has_adapter_dedicated,
+        'has_process_dedicated': has_process_dedicated,
+        'has_process_shared': has_process_shared,
+        'has_bench_shared': has_bench_shared,
+        'valid_memory_sample': valid_memory_sample,
+        'malformed_values': malformed_values,
         'foreign_vram_by_process': foreign_vram_by_process,
     }
 
@@ -357,26 +485,66 @@ def evaluate_arm_contention(
     sentinel_drift_pct: float = 0.0,
     sentinel_sigma_pct: float = 1.5,
     cpu_load_samples: list[float] | None = None,
+    vram_total_mib: float | None = None,
+    is_display: bool = True,
+    idle_bench_shared_mib: float | None = None,
+    require_telemetry: bool = False,
 ) -> dict[str, Any]:
     """Summarize and validate one arm's contention telemetry against fixed invalidation thresholds."""
-    foreign_vrams = [float(s.get('foreign_dedicated_mib', 0.0)) for s in samples]
-    foreign_utils = [float(s.get('foreign_3d_util_pct', 0.0)) for s in samples]
-    bench_shared = [float(s.get('bench_shared_mib', 0.0)) for s in samples]
+    foreign_vrams = [
+        float(s['foreign_dedicated_mib'])
+        for s in samples
+        if s.get('foreign_dedicated_mib') is not None and math.isfinite(float(s['foreign_dedicated_mib']))
+    ]
+    foreign_utils = [
+        float(s['foreign_3d_util_pct'])
+        for s in samples
+        if s.get('foreign_3d_util_pct') is not None and math.isfinite(float(s['foreign_3d_util_pct']))
+    ]
+    valid_shared: list[float] = []
+    adapter_dedicated: list[float] = []
+    for s in samples:
+        has_flag = 'valid_memory_sample' in s
+        raw_shr = s.get('bench_shared_mib')
+        if raw_shr is not None and math.isfinite(float(raw_shr)):
+            if (not has_flag) or bool(s.get('valid_memory_sample')):
+                valid_shared.append(float(raw_shr))
+        raw_ad = s.get('adapter_dedicated_mib', s.get('vram_used_mib'))
+        if raw_ad is not None and math.isfinite(float(raw_ad)):
+            adapter_dedicated.append(float(raw_ad))
 
     foreign_vram_max = max(foreign_vrams) if foreign_vrams else 0.0
     foreign_vram_med = statistics.median(foreign_vrams) if foreign_vrams else 0.0
     foreign_3d_p95 = _percentile(foreign_utils, 0.95) if foreign_utils else 0.0
-    shared_growth = (max(bench_shared) - bench_shared[0]) if len(bench_shared) >= 2 else 0.0
+    if idle_bench_shared_mib is not None and valid_shared:
+        shared_growth_val: float | None = max(valid_shared) - float(idle_bench_shared_mib)
+        telemetry_valid = True
+    elif len(valid_shared) >= 2:
+        shared_growth_val = max(valid_shared) - valid_shared[0]
+        telemetry_valid = True
+    else:
+        shared_growth_val = None
+        telemetry_valid = False
+    shared_growth = shared_growth_val if shared_growth_val is not None else 0.0
+    adapter_peak = max(adapter_dedicated) if adapter_dedicated else None
     cpu_p95 = _percentile(cpu_load_samples or [], 0.95) if cpu_load_samples else 0.0
 
     invalid_reasons: list[str] = []
     if tdr_events_delta > 0:
         invalid_reasons.append(f'TDR EventID 4101 fired ({tdr_events_delta} event(s))')
-    if shared_growth > SHARED_DEMOTION_LIMIT_MIB:
+    if shared_growth_val is not None and shared_growth_val > SHARED_DEMOTION_LIMIT_MIB:
         invalid_reasons.append(
-            f'WDDM VRAM demotion detected: benchmark shared memory grew by {shared_growth:.1f} MiB '
+            f'WDDM VRAM demotion detected: benchmark shared memory grew by {shared_growth_val:.1f} MiB '
             f'(limit {SHARED_DEMOTION_LIMIT_MIB:.0f} MiB)'
         )
+    if vram_total_mib is not None and adapter_peak is not None:
+        reserve_mib = compute_reserve_mib(is_display=is_display, foreign_peak_mib=foreign_vram_max)
+        ceiling_mib = float(vram_total_mib) - reserve_mib
+        if adapter_peak > ceiling_mib:
+            invalid_reasons.append(
+                f'Adapter dedicated VRAM peak {adapter_peak:.1f} MiB exceeded reserve ceiling '
+                f'{ceiling_mib:.1f} MiB ({vram_total_mib:.0f} total - {reserve_mib:.0f} reserve)'
+            )
     if foreign_3d_p95 > FOREIGN_3D_UTIL_LIMIT_PCT:
         invalid_reasons.append(
             f'Foreign GPU 3D utilization p95 {foreign_3d_p95:.1f}% exceeded {FOREIGN_3D_UTIL_LIMIT_PCT:.0f}%'
@@ -387,12 +555,20 @@ def evaluate_arm_contention(
         )
     if power_plan_changed:
         invalid_reasons.append('Windows power plan changed during arm')
+    if require_telemetry and not telemetry_valid:
+        invalid_reasons.append(
+            f'Insufficient valid GPU memory telemetry ({len(valid_shared)} valid sample(s); residency_unverified)'
+        )
 
     return {
         'foreign_vram_max': round(foreign_vram_max, 2),
         'foreign_vram_median': round(foreign_vram_med, 2),
         'foreign_3d_util_p95': round(foreign_3d_p95, 2),
         'bench_shared_usage_growth': round(shared_growth, 2),
+        'adapter_dedicated_peak_mib': round(adapter_peak, 2) if adapter_peak is not None else None,
+        'valid_memory_samples': len(valid_shared),
+        'telemetry_valid': telemetry_valid,
+        'residency_telemetry_status': 'verified' if telemetry_valid else 'residency_unverified',
         'tdr_events': int(tdr_events_delta),
         'power_plan_changed': bool(power_plan_changed),
         'cpu_load_p95': round(cpu_p95, 2),
@@ -490,11 +666,23 @@ class WslContentionSampler:
         '}'
     )
 
-    def __init__(self, *, popen_fn: Callable[..., Any] | None = None):
+    def __init__(
+        self,
+        *,
+        popen_fn: Callable[..., Any] | None = None,
+        adapter_luid: str | None = None,
+        bench_pids: set[int] | None = None,
+    ):
         self._popen = popen_fn or subprocess.Popen
         self._proc: Any = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self.adapter_luid = adapter_luid
+        if self.adapter_luid is None and popen_fn is None:
+            card = windows_gpu()
+            if card and card.get('luid'):
+                self.adapter_luid = str(card['luid'])
+        self.bench_pids = set(bench_pids) if bench_pids is not None else None
         self.samples: list[dict[str, Any]] = []
         self.errors: list[str] = []
 
@@ -522,7 +710,14 @@ class WslContentionSampler:
                 procs = {int(k): str(v) for k, v in (raw.get('procs') or {}).items() if str(k).isdigit()}
                 if not raw.get('CounterSamples'):
                     raise ValueError('No WDDM counters')
-                self.samples.append(parse_wddm_counter_json(json.dumps(raw), pid_names=procs))
+                self.samples.append(
+                    parse_wddm_counter_json(
+                        json.dumps(raw),
+                        pid_names=procs,
+                        adapter_luid=self.adapter_luid,
+                        bench_pids=self.bench_pids,
+                    )
+                )
             except (ValueError, KeyError, TypeError) as exc:
                 self.errors.append(str(exc))
 

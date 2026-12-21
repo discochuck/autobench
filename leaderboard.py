@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -75,8 +76,80 @@ def _extract_metrics(run_dir: Path) -> dict:
     return out
 
 
+def _extract_contract_metadata(run_dir: Path, job: dict, summary: dict, result: dict) -> dict:
+    profile = job.get('profile') or {}
+    env = summary.get('environment') or {}
+    cfg = (result.get('config') or {}).get('effective') or {}
+    recipe_path = run_dir / 'recipe.json'
+    recipe = {}
+    if recipe_path.is_file():
+        try:
+            recipe = json.loads(recipe_path.read_text())
+        except Exception:
+            recipe = {}
+    if not cfg:
+        cfg = (recipe.get('config') or {}).get('effective') or {}
+    if not env:
+        env = recipe.get('environment') or {}
+
+    allocated_ctx = cfg.get('n_ctx') or profile.get('context_size')
+    kv_k = cfg.get('type_k') or profile.get('kv_encoding') or profile.get('kv_cache_type')
+    kv_v = cfg.get('type_v') or kv_k
+    kv_encoding = kv_k if (not kv_v or kv_k == kv_v) else f'{kv_k}/{kv_v}'
+    os_driver_abi = (
+        result.get('os_driver_abi')
+        or profile.get('os_driver_abi')
+        or env.get('platform_kind')
+        or 'unknown'
+    )
+    spec_mode = cfg.get('spec_type') or profile.get('spec_mode') or 'unknown'
+    flash_attn = cfg.get('flash_attn') or profile.get('flash_attn')
+    residency_class = result.get('residency_class') or 'unverified'
+    quality_status = result.get('quality_status') or 'unverified'
+    ranked_experiment_id = result.get('ranked_experiment_id') or profile.get('ranked_experiment_id')
+    comparison_design = result.get('comparison_design') or (
+        'ranked_head_to_head' if ranked_experiment_id else 'descriptive_snapshot'
+    )
+    samples = result.get('samples') or []
+    cand_samples = [s for s in samples if s.get('arm') == 'candidate']
+    n_launches = len({s.get('launch') for s in cand_samples if s.get('launch') is not None}) or None
+    n_samples = len(cand_samples) or None
+
+    contract_hash = result.get('comparison_contract_hash')
+    if not contract_hash:
+        gpu_env = env.get('gpu') or {}
+        contract_payload = {
+            'suite_revision': profile.get('suite_revision'),
+            'track_id': profile.get('track_id'),
+            'os_driver_abi': os_driver_abi,
+            'gpu_driver_version': gpu_env.get('driver_version'),
+            'allocated_ctx': allocated_ctx,
+            'kv_encoding': kv_encoding,
+            'flash_attn': flash_attn,
+            'spec_mode': spec_mode,
+            'residency_class': residency_class,
+        }
+        contract_hash = hashlib.sha256(json.dumps(contract_payload, sort_keys=True).encode()).hexdigest()[:16]
+
+    return {
+        'profile_id': profile.get('profile_id'),
+        'allocated_ctx': allocated_ctx,
+        'kv_encoding': kv_encoding,
+        'flash_attn': flash_attn,
+        'os_driver_abi': os_driver_abi,
+        'spec_mode': spec_mode,
+        'residency_class': residency_class,
+        'quality_status': quality_status,
+        'comparison_design': comparison_design,
+        'ranked_experiment_id': ranked_experiment_id,
+        'comparison_contract_hash': contract_hash,
+        'n_launches': n_launches,
+        'n_samples': n_samples,
+    }
+
+
 def collect(runs_root: Path) -> list[dict]:
-    latest: dict[tuple[str, str, str, str], dict] = {}
+    latest: dict[tuple, dict] = {}
     for summary_path in sorted(runs_root.glob('*/*/summary.json')):
         run_dir = summary_path.parent
         job_path = run_dir / 'job.json'
@@ -89,7 +162,7 @@ def collect(runs_root: Path) -> list[dict]:
             continue
         result = summary.get('result') or {}
         verdict = result.get('verdict') or summary.get('status')
-        if verdict not in ('improved', 'regressed', 'inconclusive'):
+        if verdict not in ('improved', 'regressed', 'inconclusive', 'faster', 'slower', 'no_change'):
             continue
         metrics = _extract_metrics(run_dir)
         if not any(metrics.get(k) is not None for k in ('short_decode', 'prefill_peak', 'decode_4k')):
@@ -98,10 +171,22 @@ def collect(runs_root: Path) -> list[dict]:
         fixture = str(profile.get('fixture') or profile.get('model_file') or 'unknown')
         model = Path(fixture).name
         source = str(job.get('source') or 'unknown').removeprefix('github.com/')
-        release = str((job.get('release') or {}).get('label') or 'unknown')
+        rel = job.get('release') or {}
+        release = str(rel.get('label') or 'unknown')
+        engine_revision = str(rel.get('revision') or release)
         host = summary.get('host') or {}
-        gpu = str(host.get('gpu') or host.get('hostname') or 'local-gpu')
-        key = (gpu, model, source, release)
+        gpu = str((summary.get('environment') or {}).get('gpu', {}).get('name') or host.get('gpu') or host.get('hostname') or 'local-gpu')
+        meta = _extract_contract_metadata(run_dir, job, summary, result)
+
+        pid = meta['profile_id']
+        if not pid:
+            cmd_hash = hashlib.sha256(json.dumps(profile.get('command') or [], sort_keys=True).encode()).hexdigest()[:8]
+            pid = f"legacy:{source}:{model}:{meta['allocated_ctx']}:{cmd_hash}"
+        if meta['ranked_experiment_id']:
+            key = (meta['ranked_experiment_id'], gpu, pid, meta['comparison_contract_hash'], engine_revision)
+        else:
+            key = (gpu, pid, meta['comparison_contract_hash'], engine_revision)
+
         mtime = summary_path.stat().st_mtime
         if key not in latest or mtime > latest[key]['_mtime']:
             latest[key] = {
@@ -109,9 +194,12 @@ def collect(runs_root: Path) -> list[dict]:
                 'model': model,
                 'engine': source,
                 'release': release,
+                'engine_revision': engine_revision,
                 'verdict': verdict,
                 'elapsed_s': _num(summary.get('elapsed_seconds')),
                 'report': str(run_dir / 'REPORT.md'),
+                **meta,
+                'resolved_profile_id': pid,
                 **metrics,
                 '_mtime': mtime,
             }
@@ -126,7 +214,7 @@ def render_markdown(rows: list[dict]) -> str:
     lines = [
         '# Autobench Leaderboard',
         '',
-        f'Aggregated from **{len(rows)}** completed hardware × model × engine runs.',
+        f'Aggregated from **{len(rows)}** completed hardware × model × engine runs (descriptive view unless scoped by `ranked_experiment_id`).',
         '',
     ]
     by_model: dict[str, list[dict]] = {}
@@ -139,12 +227,15 @@ def render_markdown(rows: list[dict]) -> str:
     for model, mrows in by_model.items():
         lines.append(f'## `{model}`')
         lines.append('')
-        lines.append('| Engine | Release | Verdict | Short Dec | 4K Dec | Peak PP | 128K PP | Startup | Peak VRAM |')
-        lines.append('|---|---|---|---:|---:|---:|---:|---:|---:|')
+        lines.append('| Engine | Release | Ctx | KV | ABI | Verdict | Short Dec | 4K Dec | Peak PP | 128K PP | Startup | Peak VRAM |')
+        lines.append('|---|---|---:|---|---|---|---|---:|---:|---:|---:|---:|')
         for r in mrows:
             vram = f"{r['gpu_peak_mib'] / 1024:.2f} GiB" if r['gpu_peak_mib'] is not None else '—'
+            ctx_lbl = f"{int(r['allocated_ctx']) // 1024}K" if isinstance(r.get('allocated_ctx'), int) and r['allocated_ctx'] >= 1024 else str(r.get('allocated_ctx') or '—')
+            kv_lbl = str(r.get('kv_encoding') or '—')
+            abi_lbl = str(r.get('os_driver_abi') or '—')
             lines.append(
-                f"| `{r['engine']}` | `{r['release']}` | **{r['verdict']}** | "
+                f"| `{r['engine']}` | `{r['release']}` | {ctx_lbl} | `{kv_lbl}` | `{abi_lbl}` | **{r['verdict']}** | "
                 f"{fmt(r['short_decode'], '.1f')} | {fmt(r['decode_4k'], '.1f')} | "
                 f"{fmt(r['prefill_peak'], ',.0f')} | {fmt(r['prefill_128k'], ',.0f')} | "
                 f"{fmt(r['startup_s'], '.2f')}s | {vram} |"

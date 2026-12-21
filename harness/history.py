@@ -39,13 +39,24 @@ class ProfileHistory:
         metrics_ci_vs_anchor: dict[str, tuple[float, float]] | None = None,
         verdict: str = 'no_change',
         delta_threshold: float = 0.03,
+        profile_id: str | None = None,
+        comparison_contract_hash: str | None = None,
     ) -> dict[str, Any]:
         if self.data['anchor'] is None:
             self.data['anchor'] = {'revision': anchor_revision, 'set_at': datetime.now(timezone.utc).isoformat()}
-        prev = self.data['releases'][-1] if self.data['releases'] else None
+        # Only compute ratio_vs_previous against a previous entry sharing the same anchor and contract.
+        comparable_prev = next(
+            (
+                rel for rel in reversed(self.data['releases'])
+                if rel.get('anchor_revision') == anchor_revision
+                and (comparison_contract_hash is None or rel.get('comparison_contract_hash') == comparison_contract_hash)
+                and (profile_id is None or rel.get('profile_id') in (None, profile_id))
+            ),
+            None,
+        )
         vs_prev: dict[str, float] = {}
-        if prev:
-            prev_ratios = prev.get('ratio_vs_anchor') or {}
+        if comparable_prev:
+            prev_ratios = comparable_prev.get('ratio_vs_anchor') or {}
             for k, r in metrics_ratio_vs_anchor.items():
                 if prev_ratios.get(k):
                     vs_prev[k] = round(r / prev_ratios[k], 5)
@@ -54,19 +65,36 @@ class ProfileHistory:
             'revision': revision,
             'label': label,
             'anchor_revision': anchor_revision,
+            'profile_id': profile_id,
+            'comparison_contract_hash': comparison_contract_hash,
             'verdict': verdict,
             'ratio_vs_anchor': {k: round(v, 5) for k, v in metrics_ratio_vs_anchor.items()},
             'ci_vs_anchor': {k: [round(lo, 5), round(hi, 5)] for k, (lo, hi) in (metrics_ci_vs_anchor or {}).items()},
             'ratio_vs_previous': vs_prev,
         }
         self.data['releases'].append(entry)
-        entry['cusum_alarms'] = self.cusum_alarms(delta=delta_threshold)
+        entry['cusum_alarms'] = self.cusum_alarms(
+            delta=delta_threshold,
+            anchor_revision=anchor_revision,
+            comparison_contract_hash=comparison_contract_hash,
+        )
         return entry
 
-    def cusum_alarms(self, *, delta: float = 0.03, k_slack: float = 0.005) -> dict[str, dict[str, Any]]:
+    def cusum_alarms(
+        self,
+        *,
+        delta: float = 0.03,
+        k_slack: float = 0.005,
+        anchor_revision: str | None = None,
+        comparison_contract_hash: str | None = None,
+    ) -> dict[str, dict[str, Any]]:
         """Two-sided CUSUM on anchor-relative log-ratios to catch gradual slow drift across releases."""
         by_metric: dict[str, list[float]] = {}
         for rel in self.data['releases']:
+            if anchor_revision is not None and rel.get('anchor_revision') != anchor_revision:
+                continue
+            if comparison_contract_hash is not None and rel.get('comparison_contract_hash') != comparison_contract_hash:
+                continue
             for m, r in (rel.get('ratio_vs_anchor') or {}).items():
                 if isinstance(r, (int, float)) and r > 0:
                     by_metric.setdefault(m, []).append(math.log(r))

@@ -22,8 +22,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from autobench import SHA, write
 from harness.screen import measure_screen
-from autobench_stats import reps_for_length
+from autobench_stats import reps_for_length, reps_for_suite
 from harness import bench_prompts
+from harness.effective_config import parse_placement_and_residency
 
 REPO_ROOT = 'https://github.com/Niko1221/Strata'
 ROUTER = os.environ.get('AUTOBENCH_ROUTER_CONTAINER', '')
@@ -150,7 +151,8 @@ def load_tokenizer(profile):
 
 def measure_arm(exe_path, model_path, tok, template, InklingDialect, *,
                 label, ctx, prefill_lengths, decode_tokens, context_decode_tokens,
-                run_retrieval, arm_dir, extra_args):
+                run_retrieval, arm_dir, extra_args, draft_mode='off',
+                suite_revision=None, prefill_repeats=None, vram_ceiling_mib=16128):
     arm_dir.mkdir(parents=True, exist_ok=True)
     native_model = subprocess.check_output(['wslpath', '-w', str(model_path)], text=True).strip()
     env = dict(os.environ, HIP_VISIBLE_DEVICES='1', STRATA_HIP_VMM='0')
@@ -168,7 +170,7 @@ def measure_arm(exe_path, model_path, tok, template, InklingDialect, *,
         str(exe_path), '--native', native_model, '--serve',
         '--gpu', '0', '--gpus', '1',
         '--max-context', str(ctx), '--parallel', '1',
-        '--draft', 'on', *extra_args,
+        '--draft', str(draft_mode), *extra_args,
     ]
     write(arm_dir / 'launch.json', {'argv': cmd, 'label': label, 'ctx': ctx})
 
@@ -253,9 +255,9 @@ def measure_arm(exe_path, model_path, tok, template, InklingDialect, *,
                         if adapters:
                             used_mib = max(row['bytes'] for row in adapters) / (2**20)
                             peak_mib = max(peak_mib, used_mib)
-                            if used_mib >= 16128:
+                            if used_mib >= vram_ceiling_mib:
                                 headroom_ok = False
-                                raise RuntimeError(f'VRAM headroom exhausted ({used_mib:.0f} MiB)')
+                                raise RuntimeError(f'VRAM headroom exhausted ({used_mib:.0f} MiB >= {vram_ceiling_mib} MiB)')
 
                 def read_line():
                     deadline = time.monotonic() + 1800
@@ -279,12 +281,14 @@ def measure_arm(exe_path, model_path, tok, template, InklingDialect, *,
                     worker.stdin.flush()
 
                 def call_bgen(token_ids, limit):
+                    ids_str = ','.join(map(str, token_ids))
+                    ids_sha = hashlib.sha256(ids_str.encode()).hexdigest()
                     send('BCO 0 ' + str(token_ids[0]))
-                    if not read_line().startswith('BCOK '):
+                    bcok = read_line()
+                    if not bcok.startswith('BCOK '):
                         raise RuntimeError('Strata BCO slot reset failed')
                     t0 = time.monotonic()
-                    send(f'BGEN 0 {limit} slot_read=1 temperature=0 top_k=1 seed=42 '
-                         + ','.join(map(str, token_ids)))
+                    send(f'BGEN 0 {limit} slot_read=1 temperature=0 top_k=1 seed=42 ' + ids_str)
                     generated, first = [], None
                     while not (line := read_line()).startswith('BDONE '):
                         fields = line.split()
@@ -297,6 +301,9 @@ def measure_arm(exe_path, model_path, tok, template, InklingDialect, *,
                     reason = fields[3]
                     dec_ms = float(fields[4])
                     pre_ms = float(next(x[5:] for x in fields if x.startswith('read=')))
+                    cached_field = next((x.split('=', 1)[1] for x in fields if x.startswith('cached=')), None)
+                    cache_n = int(cached_field) if cached_field is not None and cached_field.isdigit() else 0
+                    cache_prov = 'observed' if cached_field is not None else 'bco_reset_token0_unconfirmed'
                     if out_n != len(generated) or reason not in ('length', 'stop'):
                         raise RuntimeError(f'Invalid Strata BDONE: {line}')
                     prompt_tps = 1000.0 * len(token_ids) / pre_ms if pre_ms > 0 else 0.0
@@ -305,14 +312,21 @@ def measure_arm(exe_path, model_path, tok, template, InklingDialect, *,
                         'ttft_s': first,
                         'text': tok.decode(generated),
                         'tokens': generated,
+                        'submitted_token_ids_sha256': ids_sha,
+                        'finish_reason': reason,
                         'timings': {
                             'prompt_n': len(token_ids),
-                            'cache_n': 0,
+                            'cache_n': cache_n,
+                            'cache_n_provenance': cache_prov,
                             'prompt_ms': pre_ms,
                             'prompt_per_second': prompt_tps,
                             'predicted_n': out_n,
+                            'decode_tokens_counted': max(1, out_n - 1),
+                            'decode_ms': dec_ms,
+                            'decode_formula': 'n_minus_1',
                             'predicted_ms': dec_ms,
                             'predicted_per_second': pred_tps,
+                            'finish_reason': reason,
                         },
                         'done': line,
                     }
@@ -333,7 +347,9 @@ def measure_arm(exe_path, model_path, tok, template, InklingDialect, *,
                     prefills = {}
                     for length in prefill_lengths:
                         prompt_ids = exact_prompt_ids(length)
-                        warmups, reps = reps_for_length(length)
+                        warmups, reps = reps_for_suite(
+                            length, suite_revision=suite_revision, repeats=prefill_repeats
+                        )
                         for _ in range(warmups):
                             call_bgen(prompt_ids, 1)
                         probes = [call_bgen(prompt_ids, context_decode_tokens) for _ in range(reps)]
@@ -378,6 +394,8 @@ def measure_arm(exe_path, model_path, tok, template, InklingDialect, *,
             except subprocess.TimeoutExpired:
                 sampler.kill()
 
+    engine_log_text = (arm_dir / 'engine.log').read_text(errors='ignore') if (arm_dir / 'engine.log').is_file() else ''
+    residency = parse_placement_and_residency(engine_log_text, engine='strata', is_moe=True)
     return {
         'config': label, 'label': label, 'started_at': started, 'startup_s': startup_s,
         'c1_decode': statistics.median(r['timings']['predicted_per_second'] for r in decode_samples),
@@ -385,6 +403,11 @@ def measure_arm(exe_path, model_path, tok, template, InklingDialect, *,
         'ttft_short_s': statistics.median(r['ttft_s'] for r in short_samples),
         'prefills': prefills,
         'retrieval': retrieval,
+        'os_driver_abi': 'windows-native-hip',
+        'spec_mode': 'off' if str(draft_mode).lower() == 'off' else 'dflash2',
+        'placement': residency['placement'],
+        'residency_class': residency['residency_class'],
+        'weight_transform': residency['weight_transform'],
         'memory': {'gpu_peak_used_mib': round(peak_mib, 2), 'full_benchmark_headroom_passed': headroom_ok},
         'ok': True,
     }
@@ -415,6 +438,10 @@ def run(job, output):
         if running:
             subprocess.run(['docker', 'stop', '-t', '120', ROUTER], check=True, timeout=140)
 
+        draft_mode = str(profile.get('draft_mode', 'off' if profile.get('spec_mode') == 'off' else 'on'))
+        suite_rev = profile.get('suite_revision')
+        prefill_reps = profile.get('prefill_repeats')
+        vram_ceil = int(profile.get('vram_ceiling_mib', 14848 if profile.get('strict_parity') else 16128))
         rows = []
         def measure(arm, label):
             exe_path = staging[arm + '_exe']
@@ -423,6 +450,8 @@ def run(job, output):
                 label=label, ctx=ctx, prefill_lengths=prefill_lengths,
                 decode_tokens=decode_tokens, context_decode_tokens=context_decode_tokens,
                 run_retrieval=False, arm_dir=output / label, extra_args=extra_args,
+                draft_mode=draft_mode, suite_revision=suite_rev,
+                prefill_repeats=prefill_reps, vram_ceiling_mib=vram_ceil,
             )
             rows.append(row)
             with (output / 'ledger.jsonl').open('a') as ledger:
@@ -439,11 +468,21 @@ def run(job, output):
                 label=f'quality-{role}', ctx=ctx, prefill_lengths=[],
                 decode_tokens=16, context_decode_tokens=1,
                 run_retrieval=True, arm_dir=output / f'quality-{role}', extra_args=extra_args,
+                draft_mode=draft_mode, suite_revision=suite_rev,
+                prefill_repeats=prefill_reps, vram_ceiling_mib=vram_ceil,
             )
             quality[role] = {'status': 'not_measured', 'retrieval': q_row['retrieval']}
         write(output / 'quality.json', quality)
 
-        result.update(quality=quality, same_build=same_build)
+        last_row = rows[-1] if rows else {}
+        result.update(
+            quality=quality,
+            same_build=same_build,
+            os_driver_abi='windows-native-hip',
+            spec_mode='off' if draft_mode.lower() == 'off' else 'dflash2',
+            residency_class=last_row.get('residency_class', 'residency_unverified'),
+            weight_transform=last_row.get('weight_transform', 'unknown'),
+        )
         write(output / 'result.json', result)
     finally:
         try:
