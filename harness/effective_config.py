@@ -155,7 +155,10 @@ def parse_placement_and_residency(
             weight_transform = 'mixed_gguf_raw_and_sk_transcode'
         elif _first_match(r'gate_up\s+S_K\s+[1-9]\d*', log):
             weight_transform = 'sk_transcoded'
-        if _first_match(r'ram_experts_gb|ssd_experts', log) and not _first_match(r'ram_experts=0', log):
+        if (
+            (_first_match(r'ram_experts_gb|ssd_experts', log) and not _first_match(r'ram_experts=0', log))
+            or _first_match(r'keeping\s+them\s+in\s+RAM|did\s+not\s+fit\s+--vram-experts-gb', log)
+        ):
             placement['experts_device'] = {'value': 'host_tiered_offload', 'provenance': 'observed'}
         elif _first_match(r'\[ink-hip\]\s*expert codec classes', log):
             placement['experts_device'] = {'value': 'gpu_all', 'provenance': 'observed'}
@@ -425,7 +428,7 @@ def compare_effective_configs(
     return (len(diffs) == 0), diffs
 
 
-def explicit_perf_flags(profile: dict[str, Any]) -> list[str]:
+def explicit_perf_flags(profile: dict[str, Any], *, is_ik: bool = False) -> list[str]:
     """Return explicit default performance flags so llama.cpp default drift is eliminated."""
     defaults = {
         '--flash-attn': str(profile.get('flash_attn', 'on')),
@@ -433,8 +436,9 @@ def explicit_perf_flags(profile: dict[str, Any]) -> list[str]:
         '--cache-type-v': str(profile.get('cache_type_v', 'f16')),
         '--batch-size': str(profile.get('batch_size', 512)),
         '--ubatch-size': str(profile.get('ubatch_size', 256)),
-        '--cache-reuse': str(profile.get('cache_reuse', 0)),
     }
+    if not is_ik:
+        defaults['--cache-reuse'] = str(profile.get('cache_reuse', 0))
     if threads := profile.get('threads'):
         defaults['--threads'] = str(threads)
     existing = [str(t) for t in (*profile.get('default_engine_flags', []), *profile.get('engine_flags', []))]
@@ -443,5 +447,8 @@ def explicit_perf_flags(profile: dict[str, Any]) -> list[str]:
         if flag not in existing:
             flags.extend([flag, val])
     if '--no-context-shift' not in existing and '--context-shift' not in existing:
-        flags.append('--no-context-shift')
+        if is_ik:
+            flags.extend(['--context-shift', 'off'])
+        else:
+            flags.append('--no-context-shift')
     return flags

@@ -21,7 +21,7 @@ HEADLESS_RESERVE_MIB = 512.0
 SHARED_DEMOTION_LIMIT_MIB = 64.0
 FOREIGN_3D_UTIL_LIMIT_PCT = 5.0
 FOREIGN_VRAM_DRIFT_WARN_MIB = 256.0
-BENCHMARK_PROC_PATTERNS = ('vmmem', 'wsl', 'llama-server', 'strata', 'rustingstrata', 'ollama', 'vllm')
+BENCHMARK_PROC_PATTERNS = ('vmmem', 'vmwp', 'wsl', 'llama-server', 'strata', 'rustingstrata', 'ollama', 'vllm', 'maya-ik2', 'tensorfold')
 
 KV_BYTES_PER_ELEM = {
     'f32': 4.0,
@@ -252,7 +252,10 @@ def parse_wddm_counter_json(
                 has_bench_shared = True
         else:
             foreign_dedicated_mib += ded_mib
-            foreign_3d_util += util
+            # PID 4 ('System') reports Windows dxgkrnl kernel queue activity for WSL2 /dev/dxg;
+            # do not count kernel driver overhead as foreign 3D application contention.
+            if pid != 4 and name.lower() != 'system':
+                foreign_3d_util += util
             if ded_mib >= 1.0 or util >= 0.5:
                 foreign_vram_by_process.append({
                     'pid': pid,
@@ -502,10 +505,15 @@ def evaluate_arm_contention(
         if s.get('foreign_3d_util_pct') is not None and math.isfinite(float(s['foreign_3d_util_pct']))
     ]
     valid_shared: list[float] = []
+    valid_loaded_shared: list[float] = []
+    bench_dedicated_vals: list[float] = []
     adapter_dedicated: list[float] = []
     for s in samples:
         has_flag = 'valid_memory_sample' in s
         raw_shr = s.get('bench_shared_mib')
+        raw_bd = s.get('bench_dedicated_mib')
+        if raw_bd is not None and math.isfinite(float(raw_bd)):
+            bench_dedicated_vals.append(float(raw_bd))
         if raw_shr is not None and math.isfinite(float(raw_shr)):
             if (not has_flag) or bool(s.get('valid_memory_sample')):
                 valid_shared.append(float(raw_shr))
@@ -513,11 +521,35 @@ def evaluate_arm_contention(
         if raw_ad is not None and math.isfinite(float(raw_ad)):
             adapter_dedicated.append(float(raw_ad))
 
+    peak_bench_ded = max(bench_dedicated_vals) if bench_dedicated_vals else 0.0
+    if peak_bench_ded >= 512.0:
+        for s in samples:
+            has_flag = 'valid_memory_sample' in s
+            raw_shr = s.get('bench_shared_mib')
+            raw_bd = s.get('bench_dedicated_mib')
+            if (
+                raw_shr is not None and math.isfinite(float(raw_shr))
+                and raw_bd is not None and math.isfinite(float(raw_bd))
+                and float(raw_bd) >= 0.98 * peak_bench_ded
+                and ((not has_flag) or bool(s.get('valid_memory_sample')))
+            ):
+                valid_loaded_shared.append(float(raw_shr))
+
     foreign_vram_max = max(foreign_vrams) if foreign_vrams else 0.0
     foreign_vram_med = statistics.median(foreign_vrams) if foreign_vrams else 0.0
     foreign_3d_p95 = _percentile(foreign_utils, 0.95) if foreign_utils else 0.0
     if idle_bench_shared_mib is not None and valid_shared:
         shared_growth_val: float | None = max(valid_shared) - float(idle_bench_shared_mib)
+        telemetry_valid = True
+    elif len(valid_loaded_shared) >= 6:
+        # Measure sustained post-load shared growth (p95 - steady[0], skipping the first 2
+        # compute-buffer allocation samples) so ROCm /dev/dxg startup staging rings and single-sample
+        # teardown spikes do not false-trip WDDM demotion while sustained demotion still fails.
+        steady = valid_loaded_shared[2:]
+        shared_growth_val = max(0.0, _percentile(steady, 0.95) - steady[0])
+        telemetry_valid = True
+    elif len(valid_loaded_shared) >= 3:
+        shared_growth_val = max(valid_loaded_shared) - valid_loaded_shared[0]
         telemetry_valid = True
     elif len(valid_shared) >= 2:
         shared_growth_val = max(valid_shared) - valid_shared[0]

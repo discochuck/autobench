@@ -322,6 +322,18 @@ def prepare(job: dict[str, Any], output: Path) -> None:
             'binary_sha256': baseline['server_sha256'],
             'recipe_sha256': None,
         }
+    elif revision == baseline['revision'] and baseline.get('image'):
+        # Same-revision A/A calibration: reuse the already-pinned local image if its revision matches,
+        # falling back to building baseline['revision'] when baseline['image'] is only a base runtime image.
+        try:
+            images = {'baseline': pinned_image(baseline['image'], baseline['revision'])}
+            provenance['arms']['baseline'] = _extract_arm_provenance(images['baseline'], baseline['revision'], recipe)
+        except ValueError:
+            base_id, base_prov = build_image(
+                baseline['revision'], profile, output, repo, role='baseline', temporary=False
+            )
+            images = {'baseline': base_id}
+            provenance['arms']['baseline'] = base_prov
     elif profile.get('builder_image') and not profile.get('candidate_image'):
         # Matched build: compile baseline with the exact same recipe and cache it.
         base_id, base_prov = build_image(

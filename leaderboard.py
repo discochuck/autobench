@@ -73,6 +73,52 @@ def _extract_metrics(run_dir: Path) -> dict:
                 out['startup_s'] = cand(r.get('values', []))
             elif 'gpu peak' in lbl or 'vram' in lbl:
                 out['gpu_peak_mib'] = cand(r.get('values', []))
+    if out['startup_s'] is None and (st := secs.get('startup')):
+        rows = st.get('rows', [])
+        if rows:
+            out['startup_s'] = cand(rows[0].get('values', []))
+    if out['gpu_peak_mib'] is None and (vm := secs.get('vram peak mib')):
+        rows = vm.get('rows', [])
+        if rows:
+            out['gpu_peak_mib'] = cand(rows[0].get('values', []))
+
+    # Supplement from result.json / summary.json metrics when cards are split per context bucket.
+    res_path = run_dir / 'result.json'
+    if res_path.is_file():
+        try:
+            rmetrics = json.loads(res_path.read_text()).get('metrics') or {}
+        except Exception:
+            rmetrics = {}
+        pp_vals = [out['prefill_peak']] if out['prefill_peak'] is not None else []
+        for lbl, pair in rmetrics.items():
+            if not isinstance(pair, dict):
+                continue
+            val = _num(pair.get('matched'))
+            if val is None:
+                val = _num(pair.get('baseline'))
+            if val is None:
+                continue
+            low = lbl.lower()
+            if low == 'panel decode':
+                out['short_decode'] = val
+            elif low == 'panel startup' and out['startup_s'] is None:
+                out['startup_s'] = val
+            elif low == 'panel vram_peak_mib' and out['gpu_peak_mib'] is None:
+                out['gpu_peak_mib'] = val
+            elif 'decode' in low:
+                n = _parse_label_tokens(lbl)
+                if n is not None and 3800 <= n <= 4300 and out['decode_4k'] is None:
+                    out['decode_4k'] = val
+            elif 'prefill' in low:
+                pp_vals.append(val)
+                n = _parse_label_tokens(lbl)
+                if n is not None:
+                    if 3800 <= n <= 4300 and out['prefill_4k'] is None:
+                        out['prefill_4k'] = val
+                    elif n >= 120000 and out['prefill_128k'] is None:
+                        out['prefill_128k'] = val
+        if pp_vals:
+            out['prefill_peak'] = max(pp_vals)
     return out
 
 

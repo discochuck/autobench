@@ -132,6 +132,57 @@ class ContentionAndResidencyTests(unittest.TestCase):
         self.assertTrue(over['invalid'])
         self.assertTrue(any('reserve ceiling' in r for r in over['invalid_reasons']))
 
+    def test_wsl2_vmwp_attribution_and_post_load_shared_baseline(self):
+        luid_target = 'luid_0x00000000_0x00010646_phys_0'
+        payload = {
+            'CounterSamples': [
+                {'Path': rf'\\HOST\gpu adapter memory({luid_target})\dedicated usage', 'CookedValue': 7489 * MIB},
+                {'Path': rf'\\HOST\gpu process memory(pid_6092_{luid_target})\dedicated usage', 'CookedValue': 6385 * MIB},
+                {'Path': rf'\\HOST\gpu process memory(pid_6092_{luid_target})\shared usage', 'CookedValue': 106 * MIB},
+                {'Path': rf'\\HOST\gpu engine(pid_6092_{luid_target}_engtype_3d)\utilization percentage', 'CookedValue': 18.5},
+                {'Path': rf'\\HOST\gpu engine(pid_4_{luid_target}_engtype_3d)\utilization percentage', 'CookedValue': 5.4},
+                {'Path': rf'\\HOST\gpu process memory(pid_2144_{luid_target})\dedicated usage', 'CookedValue': 687 * MIB},
+            ]
+        }
+        row = parse_wddm_counter_json(
+            json.dumps(payload),
+            pid_names={6092: 'vmwp', 4: 'System', 2144: 'dwm'},
+            adapter_luid=luid_target,
+        )
+        self.assertEqual(row['bench_dedicated_mib'], 6385.0)
+        self.assertEqual(row['bench_shared_mib'], 106.0)
+        self.assertEqual(row['foreign_dedicated_mib'], 687.0)
+        self.assertEqual(row['foreign_3d_util_pct'], 0.0)
+        self.assertTrue(row['valid_memory_sample'])
+
+        # Startup ROCm staging jump (6.7 -> 105 MiB) followed by steady 105..107 MiB must NOT false-trip demotion
+        steady = evaluate_arm_contention(
+            [
+                {'adapter_dedicated_mib': 1100.0, 'bench_dedicated_mib': 45.0, 'bench_shared_mib': 6.7, 'foreign_dedicated_mib': 900.0, 'foreign_3d_util_pct': 0.0, 'valid_memory_sample': True},
+                {'adapter_dedicated_mib': 7489.0, 'bench_dedicated_mib': 6385.0, 'bench_shared_mib': 105.0, 'foreign_dedicated_mib': 900.0, 'foreign_3d_util_pct': 0.0, 'valid_memory_sample': True},
+                {'adapter_dedicated_mib': 7489.0, 'bench_dedicated_mib': 6385.0, 'bench_shared_mib': 106.0, 'foreign_dedicated_mib': 900.0, 'foreign_3d_util_pct': 0.0, 'valid_memory_sample': True},
+                {'adapter_dedicated_mib': 7489.0, 'bench_dedicated_mib': 6385.0, 'bench_shared_mib': 107.5, 'foreign_dedicated_mib': 900.0, 'foreign_3d_util_pct': 0.0, 'valid_memory_sample': True},
+            ],
+            vram_total_mib=16191.5,
+            is_display=True,
+            require_telemetry=True,
+        )
+        self.assertFalse(steady['invalid'])
+        self.assertEqual(steady['bench_shared_usage_growth'], 2.5)
+        self.assertEqual(steady['residency_telemetry_status'], 'verified')
+
+        # Long steady run with 1-sample teardown transient stays valid, while sustained demotion still fails
+        def _pt(ded, shr):
+            return {'adapter_dedicated_mib': ded + 1000.0, 'bench_dedicated_mib': ded, 'bench_shared_mib': shr,
+                    'foreign_dedicated_mib': 900.0, 'foreign_3d_util_pct': 0.0, 'valid_memory_sample': True}
+        long_clean = [_pt(8600.0, 36.0), _pt(10230.0, 146.0), _pt(10320.0, 190.0)] + [_pt(10320.0, 205.0)] * 20 + [_pt(10320.0, 405.0)]
+        ev_clean = evaluate_arm_contention(long_clean, vram_total_mib=16191.5, is_display=True, require_telemetry=True)
+        self.assertFalse(ev_clean['invalid'])
+        long_demote = [_pt(10320.0, 146.0), _pt(10320.0, 205.0)] + [_pt(10320.0, 205.0)] * 10 + [_pt(10320.0, 420.0)] * 5
+        ev_demote = evaluate_arm_contention(long_demote, vram_total_mib=16191.5, is_display=True, require_telemetry=True)
+        self.assertTrue(ev_demote['invalid'])
+        self.assertTrue(any('demotion' in r for r in ev_demote['invalid_reasons']))
+
 
 class EffectiveConfigAndPlacementTests(unittest.TestCase):
     def test_ollama_kv_log_and_cpu_mapped_embedding_classification(self):
@@ -213,6 +264,17 @@ class EffectiveConfigAndPlacementTests(unittest.TestCase):
         self.assertEqual(strata_gguf['residency_class'], 'gpu_compute_cpu_input_embed')
         self.assertEqual(strata_gguf['placement']['input_embeddings_device']['value'], 'host_pinned')
         self.assertEqual(strata_gguf['weight_transform'], 'mixed_gguf_raw_and_sk_transcode')
+
+        # Strata expert spill to RAM under --vram-experts-gb cap => host_offloaded
+        strata_spill = parse_placement_and_residency(
+            '[kv] hip: K/V cache fp16 (--kv given)\n'
+            '[ink-hip] 394 experts (0.90 GiB, transcoded) did not fit --vram-experts-gb / --ram-experts-gb: keeping them in RAM instead of re-reading and re-transcoding them from the file on every token\n'
+            '[ink-hip] expert codec classes over 24 layers: gate_up S_K 11 / SF4 0 / MX8 0 / other (GGUF or mixed) 13\n',
+            engine='strata',
+            is_moe=True,
+        )
+        self.assertEqual(strata_spill['residency_class'], 'host_offloaded')
+        self.assertEqual(strata_spill['placement']['experts_device']['value'], 'host_tiered_offload')
 
     def test_strict_compare_rejects_missing_mandatory_but_allows_inapplicable_spec_draft(self):
         base = {

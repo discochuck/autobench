@@ -657,7 +657,7 @@ def run(job, output):
             '--n-gpu-layers', str(profile['gpu_layers']),
             *([] if is_ik else ['--fit', 'off']),
             *([] if is_ik or has_lv else ['-lv', '4']),
-            *explicit_perf_flags(profile),
+            *explicit_perf_flags(profile, is_ik=is_ik),
             *extra_cfg_flags]
     configurations = {name: {'name': name, 'args': ['--model', name, *args]} for name in models}
     write(output / 'environment.json', {'images': images, 'runtimes': runtimes, 'configurations': configurations,

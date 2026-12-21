@@ -2073,7 +2073,13 @@ def _execute_ab(args, state_dir, model_path, out_dir, runner, lease_factory):
 def cmd_calibrate(db, config, args):
     """Queue an A/A baseline calibration job to populate/refresh noise-registry.json."""
     matched = _select_runnable_profile(config, args.profile)
-    profile = dict(matched, calibrate=True, blocks=max(2, int(args.blocks)))
+    profile = dict(
+        matched,
+        calibrate=True,
+        blocks=max(2, int(args.blocks)),
+        quality_screen=False,
+        tuning_sweep=None,
+    )
     source_key = profile.get('watch')
     if not source_key:
         raise SystemExit('Profile lacks a concrete watch key for calibration')
