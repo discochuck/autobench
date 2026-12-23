@@ -260,6 +260,60 @@ def reps_for_suite(
     return reps_for_length(length)
 
 
+FAST_SCREEN_LENGTHS = (4096, 16384, 32768)
+
+
+def resolve_screening_tier(
+    profile: dict[str, Any],
+    *,
+    tier: str | None = None,
+) -> dict[str, Any]:
+    """Resolve two-tier screening cadence ('fast' daily screen vs 'full' promotion ladder).
+
+    - 'fast': up to 32K populated context ([4096, 16384, 32768] filtered to fit allocated ctx),
+      1 warmup + 2 measured repeats (~5-8 min per arm).
+    - 'full': complete profile prefill_lengths ladder (up to 127K), 1 warmup + 3 repeats
+      under suite_revision 2026.12-r2.
+    - 'short': legacy short smoke tier (512, 2048).
+    """
+    chosen = str(tier or profile.get('screening_tier') or 'full').strip().lower()
+    ctx = int(profile.get('context_size', 131072))
+    decode_tokens = int(profile.get('context_decode_tokens', 64))
+    configured = [int(x) for x in (profile.get('prefill_lengths') or [])]
+
+    if chosen == 'short':
+        lengths = configured or [512, 2048]
+        return {'tier': 'short', 'prefill_lengths': tuple(lengths), 'warmups': 1, 'reps': 2}
+    if chosen == 'fast':
+        if configured:
+            fast_lens = [n for n in configured if n in FAST_SCREEN_LENGTHS and n + decode_tokens <= ctx]
+            if not fast_lens:
+                fast_lens = [n for n in configured if n <= 32768 and n + decode_tokens <= ctx]
+        else:
+            fast_lens = [n for n in FAST_SCREEN_LENGTHS if n + decode_tokens <= ctx]
+        if not fast_lens:
+            fast_lens = [min(4096, max(512, ctx - decode_tokens))]
+        return {'tier': 'fast', 'prefill_lengths': tuple(fast_lens), 'warmups': 1, 'reps': 2}
+
+    # 'full'
+    full_lens = configured or [n for n in (4096, 8192, 16384, 32768, 65536, 130048) if n + decode_tokens <= ctx]
+    warmups, reps = reps_for_suite(
+        max(full_lens) if full_lens else None,
+        suite_revision=profile.get('suite_revision'),
+        repeats=profile.get('prefill_repeats'),
+    )
+    return {'tier': 'full', 'prefill_lengths': tuple(full_lens), 'warmups': warmups, 'reps': reps}
+
+
+def should_escalate_to_full(verdict_block: dict[str, Any] | None) -> bool:
+    """Return True when a fast-tier screen indicates a shift worthy of a full 128K ladder."""
+    if not isinstance(verdict_block, dict):
+        return False
+    if verdict_block.get('escalate'):
+        return True
+    return str(verdict_block.get('overall') or '') in {'improved', 'regressed', 'faster', 'slower'}
+
+
 def compute_mde(sigma_launch: float, k_blocks: int, *, alpha: float = ALPHA_DEFAULT, power: float = POWER_DEFAULT) -> float:
     """Minimum detectable relative effect (as fraction, e.g. 0.032 = 3.2%) for k blocks."""
     if k_blocks <= 0 or sigma_launch <= 0:

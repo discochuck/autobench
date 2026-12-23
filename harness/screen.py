@@ -126,7 +126,12 @@ def summarize(design, samples, reports, configs):
     return result
 
 
-def measure_screen(profile, measure):
+def measure_screen(profile, measure, *, preflight_fn=None):
+    from harness.contention import preflight_telemetry_check
+    if profile.get('telemetry_preflight'):
+        pf = (preflight_fn or preflight_telemetry_check)()
+        if not pf.get('ok'):
+            raise RuntimeError('Telemetry preflight failed before launch 1: ' + '; '.join(pf.get('reasons') or ['unknown']))
     design = schedule(profile)
     samples, reports, configs, labels = [], [], [], []
     headroom = {'baseline': True, 'candidate': True}

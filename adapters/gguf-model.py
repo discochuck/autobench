@@ -23,7 +23,7 @@ for _p in (str(HERE), str(HERE.parent)):
         sys.path.insert(0, _p)
 from autobench import candidates, digest, stage_model, write
 from autobench_stats import (
-    DEFAULT_DELTAS, reps_for_length, reps_for_suite,
+    DEFAULT_DELTAS, reps_for_length, reps_for_suite, resolve_screening_tier,
 )
 from benchmark_workloads import (
     Checkpoints, REPAIR_TASKS, percentile, quality_suite_passed,
@@ -34,6 +34,7 @@ from harness.effective_config import (
     explicit_perf_flags, parse_effective_config, parse_effective_config_with_provenance, parse_system_info,
 )
 from harness.environment import detect_platform
+from harness.prompt_bank import PromptBank, token_ids_sha256
 
 HARNESS = HERE.parent / 'harness'
 
@@ -314,14 +315,26 @@ def run(job, output):
     )
     decode = bench.streaming
     short = profile.get('screening_tier') == 'short' and not profile.get('hillclimb')
-    if configured_prefills := profile.get('prefill_lengths'):
+    tier_plan = resolve_screening_tier(profile)
+    if short:
+        prefill_lengths = tuple(int(length) for length in (profile.get('prefill_lengths') or (512, 2048)))
+    elif profile.get('screening_tier') == 'fast' and not profile.get('hillclimb'):
+        prefill_lengths = tier_plan['prefill_lengths']
+    elif configured_prefills := profile.get('prefill_lengths'):
         prefill_lengths = tuple(int(length) for length in configured_prefills)
     else:
-        prefill_lengths = (512, 2048) if short else (4096, 8192)
-    decode_tokens = 48 if short else 192
+        prefill_lengths = (4096, 8192)
+    decode_tokens = 48 if short else int(profile.get('decode_tokens', 192))
     context_decode_tokens = int(profile.get('context_decode_tokens', 128))
     soak_s = float(profile.get('soak_s', 0))
     power = bench.power()
+    bank_root = Path(profile.get('prompt_bank_dir') or ((output.parents[2] if len(output.parents) > 2 else output) / 'prompt-bank'))
+    prompt_bank = PromptBank(bank_root)
+    tok_key = str(
+        (profile.get('baseline') or {}).get('model_sha256')
+        or (profile.get('baseline') or {}).get('sha256')
+        or Path(profile.get('fixture', 'gguf')).stem
+    )[:16]
 
     def stream(tokens, count, watch, trace=False, ignore_eos=False):
         if count != 1 and not trace and not ignore_eos:
@@ -455,20 +468,29 @@ def run(job, output):
         def prepare(self):
             super().prepare()
             self.prefills = {}
+            self.prefill_hashes = {}
             for length in prefill_lengths:
                 label = str(length)
-                estimate = length
-                for _ in range(5):
-                    prompt, _ = self.skill.document(estimate, seed=length)
-                    tokens = self.template(prompt)
-                    if len(tokens) >= length:
-                        self.prefills[label] = tokens[:length]
-                        break
-                    estimate = int(estimate * length / len(tokens)) + 64
-                else:
-                    raise RuntimeError(f'Cannot prepare {length} actual input tokens')
+
+                def _build_exact(target_len: int) -> list[int]:
+                    estimate = target_len
+                    for _ in range(6):
+                        prompt, _ = self.skill.document(estimate, seed=target_len)
+                        tokens = self.template(prompt)
+                        if len(tokens) >= target_len:
+                            return tokens[:target_len]
+                        estimate = int(estimate * target_len / max(1, len(tokens))) + 64
+                    raise RuntimeError(f'Cannot prepare {target_len} actual input tokens')
+
+                toks, tok_sha, _ = prompt_bank.get_or_build_token_ids(
+                    f'llama-{tok_key}', length, _build_exact,
+                    metadata={'model': Path(profile.get('fixture', 'model')).name},
+                )
+                self.prefills[label] = toks
+                self.prefill_hashes[label] = tok_sha
             write(output / 'prompts.json', {
-                'panel': self.panels, 'short': self.short, 'prefills': self.prefills,
+                'panel': self.panels, 'short': self.short,
+                'prefills': self.prefills, 'prefill_hashes': self.prefill_hashes,
             })
 
         def measure(self, config, label):
@@ -531,12 +553,15 @@ def run(job, output):
             prefills = {}
             for length, tokens in self.prefills.items():
                 n_tok = int(length)
-                warmups, reps = reps_for_suite(
-                    n_tok,
-                    suite_revision=profile.get('suite_revision'),
-                    repeats=profile.get('prefill_repeats'),
-                )
-                tok_sha = hashlib.sha256(','.join(map(str, tokens)).encode()).hexdigest()
+                if profile.get('screening_tier') == 'fast' and not profile.get('prefill_repeats'):
+                    warmups, reps = tier_plan['warmups'], tier_plan['reps']
+                else:
+                    warmups, reps = reps_for_suite(
+                        n_tok,
+                        suite_revision=profile.get('suite_revision'),
+                        repeats=profile.get('prefill_repeats'),
+                    )
+                tok_sha = self.prefill_hashes.get(length) or token_ids_sha256(tokens)
 
                 def prefill_set(tokens=tokens, n_tok=n_tok, reps=reps, warmups=warmups, tok_sha=tok_sha):
                     for _ in range(warmups):

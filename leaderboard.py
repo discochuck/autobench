@@ -256,22 +256,100 @@ def collect(runs_root: Path) -> list[dict]:
     return rows
 
 
-def render_markdown(rows: list[dict]) -> str:
+def collect_arenas(arenas_root: Path) -> list[dict]:
+    """Collect same-session counterbalanced cross-engine arena results."""
+    if not arenas_root.is_dir():
+        return []
+    experiments: list[dict] = []
+    for path in sorted(arenas_root.glob('*/arena-result.json')):
+        try:
+            data = json.loads(path.read_text())
+        except Exception:
+            continue
+        if isinstance(data, dict) and data.get('ranked_experiment_id') and data.get('arms'):
+            data = dict(data)
+            data.setdefault('report', str(path.with_name('REPORT.md')))
+            experiments.append(data)
+    experiments.sort(key=lambda e: str(e.get('completed_at') or e.get('started_at') or ''), reverse=True)
+    return experiments
+
+
+def _is_calibration_row(row: dict) -> bool:
+    rel = str(row.get('release') or '')
+    return rel.startswith('calibrate-') or bool(row.get('calibrate'))
+
+
+def render_markdown(
+    rows: list[dict],
+    *,
+    arenas: list[dict] | None = None,
+    noise_registry: dict | None = None,
+) -> str:
+    release_rows = [r for r in rows if not _is_calibration_row(r)]
+    cal_rows = [r for r in rows if _is_calibration_row(r)]
+    arena_list = list(arenas or [])
+
     lines = [
         '# Autobench Leaderboard',
         '',
-        f'Aggregated from **{len(rows)}** completed hardware × model × engine runs (descriptive view unless scoped by `ranked_experiment_id`).',
+        (
+            f'Aggregated from **{len(release_rows)}** release runs, '
+            f'**{len(arena_list)}** ranked cross-engine arena session(s), and '
+            f'**{len(cal_rows)}** A/A calibration baseline(s).'
+        ),
         '',
     ]
-    by_model: dict[str, list[dict]] = {}
-    for r in rows:
-        by_model.setdefault(r['model'], []).append(r)
 
     def fmt(v, spec):
         return format(v, spec) if v is not None else '—'
 
+    if arena_list:
+        lines.append('## Ranked Arena (Same-Session Counterbalanced Comparisons)')
+        lines.append('')
+        for exp in arena_list:
+            exp_id = exp.get('ranked_experiment_id', 'unknown')
+            track = exp.get('track_id', 'custom')
+            model = exp.get('model', 'unknown')
+            ctx = exp.get('allocated_ctx')
+            ctx_lbl = f'{int(ctx) // 1024}K' if isinstance(ctx, int) and ctx >= 1024 else str(ctx or '—')
+            tier = exp.get('tier', 'full')
+            lines.append(f'### `{track}` — `{model}` ({ctx_lbl}, tier `{tier}`, `{exp_id}`)')
+            lines.append('')
+            lines.append('| Rank | Engine / Profile | KV | ABI | Residency | Status | 4K PP | 32K PP | 4K Dec | 32K Dec | Peak VRAM | n |')
+            lines.append('|---:|---|---|---|---|---|---:|---:|---:|---:|---:|---:|')
+            arms = sorted(
+                exp.get('arms', []),
+                key=lambda a: (
+                    0 if a.get('status') == 'qualified' else (1 if str(a.get('status', '')).startswith('qualified') else 2),
+                    -(a.get('prefill_32k') or a.get('prefill_4k') or 0.0),
+                ),
+            )
+            strict_rank = 0
+            for arm in arms:
+                strict_ok = arm.get('status') == 'qualified' and arm.get('cohort_kind', 'strict_same_artifact') == 'strict_same_artifact'
+                if strict_ok:
+                    strict_rank += 1
+                    rk = str(strict_rank)
+                else:
+                    rk = '—'
+                vram = f"{arm['gpu_peak_mib'] / 1024:.2f} GiB" if arm.get('gpu_peak_mib') is not None else '—'
+                lines.append(
+                    f"| {rk} | `{arm.get('profile_id') or arm.get('engine')}` | `{arm.get('kv_encoding') or '—'}` | "
+                    f"`{arm.get('os_driver_abi') or '—'}` | `{arm.get('residency_class') or 'unverified'}` | "
+                    f"**{arm.get('status') or 'unknown'}** | {fmt(arm.get('prefill_4k'), ',.0f')} | "
+                    f"{fmt(arm.get('prefill_32k'), ',.0f')} | {fmt(arm.get('decode_4k'), '.1f')} | "
+                    f"{fmt(arm.get('decode_32k'), '.1f')} | {vram} | {arm.get('n_reps') or '—'} |"
+                )
+            lines.append('')
+
+    lines.append('## Release Tracker (Within-Engine A/B History)')
+    lines.append('')
+    by_model: dict[str, list[dict]] = {}
+    for r in release_rows:
+        by_model.setdefault(r['model'], []).append(r)
+
     for model, mrows in by_model.items():
-        lines.append(f'## `{model}`')
+        lines.append(f'### `{model}`')
         lines.append('')
         lines.append('| Engine | Release | Ctx | KV | ABI | Verdict | Short Dec | 4K Dec | Peak PP | 128K PP | Startup | Peak VRAM |')
         lines.append('|---|---|---:|---|---|---|---|---:|---:|---:|---:|---:|')
@@ -287,6 +365,28 @@ def render_markdown(rows: list[dict]) -> str:
                 f"{fmt(r['startup_s'], '.2f')}s | {vram} |"
             )
         lines.append('')
+
+    if cal_rows or noise_registry:
+        lines.append('## Calibration & Noise Floor (A/A Baselines)')
+        lines.append('')
+        if noise_registry:
+            entries = noise_registry.get('entries', noise_registry)
+            lines.append(f'Active contract-namespaced noise-registry entries: **{len(entries)}**.')
+            lines.append('')
+        if cal_rows:
+            lines.append('| Profile | Model | Ctx | KV | ABI | Short Dec | 4K Dec | Peak PP | 128K PP | Startup | Peak VRAM |')
+            lines.append('|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|')
+            for r in cal_rows:
+                vram = f"{r['gpu_peak_mib'] / 1024:.2f} GiB" if r['gpu_peak_mib'] is not None else '—'
+                ctx_lbl = f"{int(r['allocated_ctx']) // 1024}K" if isinstance(r.get('allocated_ctx'), int) and r['allocated_ctx'] >= 1024 else str(r.get('allocated_ctx') or '—')
+                pid = r.get('profile_id') or r.get('release')
+                lines.append(
+                    f"| `{pid}` | `{r['model']}` | {ctx_lbl} | `{r.get('kv_encoding') or '—'}` | `{r.get('os_driver_abi') or '—'}` | "
+                    f"{fmt(r['short_decode'], '.1f')} | {fmt(r['decode_4k'], '.1f')} | "
+                    f"{fmt(r['prefill_peak'], ',.0f')} | {fmt(r['prefill_128k'], ',.0f')} | "
+                    f"{fmt(r['startup_s'], '.2f')}s | {vram} |"
+                )
+            lines.append('')
     return '\n'.join(lines)
 
 
@@ -294,15 +394,24 @@ def main() -> None:
     root = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--runs', type=Path, default=root / '.autobench' / 'runs')
+    parser.add_argument('--arenas', type=Path, default=root / '.autobench' / 'arenas')
+    parser.add_argument('--noise-registry', type=Path, default=root / '.autobench' / 'noise-registry.json')
     parser.add_argument('--json-out', type=Path, default=root / '.autobench' / 'leaderboard.json')
     parser.add_argument('--md-out', type=Path, default=root / 'LEADERBOARD.md')
     args = parser.parse_args()
 
     rows = collect(args.runs)
+    arenas = collect_arenas(args.arenas)
+    reg = None
+    if args.noise_registry.is_file():
+        try:
+            reg = json.loads(args.noise_registry.read_text())
+        except Exception:
+            reg = None
     args.json_out.parent.mkdir(parents=True, exist_ok=True)
-    args.json_out.write_text(json.dumps(rows, indent=2) + '\n')
-    args.md_out.write_text(render_markdown(rows))
-    print(f'Wrote {len(rows)} entries -> {args.json_out} and {args.md_out}')
+    args.json_out.write_text(json.dumps({'runs': rows, 'arenas': arenas}, indent=2) + '\n')
+    args.md_out.write_text(render_markdown(rows, arenas=arenas, noise_registry=reg))
+    print(f'Wrote {len(rows)} run entries and {len(arenas)} arena session(s) -> {args.json_out} and {args.md_out}')
 
 
 if __name__ == '__main__':

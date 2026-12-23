@@ -1,57 +1,115 @@
-# Autobench Deterministic KLD Evaluation Corpus (v1)
-# Fixed synthetic technical corpus spanning systems prose, algorithms, SQL, JSON, and math.
-# Do not modify in-place without updating corpus_sha256 baselines.
+Deterministic evaluation of language model quantization and inference engine parity requires stable, reproducible text spans that mix technical exposition, structured reasoning, numeric precision, and code-like syntax without overlapping common chat prompts.
 
-Section 1: Systems Architecture and Memory Hierarchy
-Modern discrete graphics processors combine high-bandwidth on-package memory with deeply pipelined compute units. During autoregressive language model decoding, each emitted token requires streaming every active weight tensor from device memory once per forward step, while attention layers additionally read every cached key and value vector across the populated context length. Consequently, short-context single-user decoding is predominantly memory-bandwidth bound, whereas long-context prompt ingestion becomes compute-bound in the projection and attention kernels. When a desktop compositor shares the same physical adapter under a display driver model, VRAM oversubscription does not always surface as an immediate out-of-memory error; instead, allocations may be silently demoted across the PCI Express bus into shared host memory, producing severe latency regressions that look superficially like engine slowdowns.
+1. Memory Hierarchies and Bandwidth Ceilings
+Modern discrete GPUs expose high-bandwidth GDDR6 or HBM pools alongside much narrower PCI Express links to host system memory. When a transformer decodes one token at a time at batch size one, matrix-vector products read every active weight byte once per generated token. Consequently, decode throughput is bounded by the ratio of effective device memory bandwidth to the sum of active weight bytes and live key-value cache bytes read during attention. If even a fraction of active experts or key-value blocks spills over PCIe into pinned host RAM, per-token latency increases sharply and measured bandwidth utilization ceases to reflect on-package GPU memory.
 
-Section 2: Algorithmic Invariants and Python Reference Code
+In hybrid architectures combining linear recurrent layers with sparse global attention, key-value cache footprint scales only with the subset of global attention layers and the fixed ring size of sliding-window attention layers. Accurate memory budgeting therefore requires inspecting per-layer attention head counts, head dimensions, sliding-window patterns, recurrent convolution states, and looped layer visits rather than multiplying a single uniform head count by the physical block count.
+
+2. Quantization Formats and Numerical Drift
+Post-training quantization represents floating-point weight tensors in compact block-structured encodings. Group-wise block formats such as Q4_K_M, Q8_0, and MXFP4 trade storage density against quantization error, while micro-scaled floating-point formats such as FP8 E4M3 compress attention caches with lower dynamic range than IEEE binary16. Two engines loading the same quantized archive may still execute distinct arithmetic if one runtime transcodes selected experts into a custom codec or expands dense projection layers into BF16 during upload. Measuring teacher-forced Kullback-Leibler divergence and top-1 next-token agreement on a fixed held-out corpus distinguishes benign scheduling optimizations from silent numerical regressions.
+
+3. Systems Implementation Notes
 ```python
-def merge_intervals(intervals: list[tuple[int, int]]) -> list[list[int]]:
-    if not intervals:
-        return []
-    ordered = sorted((min(a, b), max(a, b)) for a, b in intervals)
-    merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
-    for start, end in ordered[1:]:
-        if start <= merged[-1][1]:
-            if end > merged[-1][1]:
-                merged[-1][1] = end
+def rolling_median(values: list[float], window: int) -> list[float]:
+    if window <= 0:
+        raise ValueError("window must be positive")
+    result: list[float] = []
+    for idx in range(len(values)):
+        span = sorted(values[max(0, idx - window + 1) : idx + 1])
+        mid = len(span) // 2
+        if len(span) % 2 == 1:
+            result.append(span[mid])
         else:
-            merged.append([start, end])
-    return merged
-
-
-def binary_search_left(values: list[int], target: int) -> int:
-    lo, hi = 0, len(values)
-    while lo < hi:
-        mid = lo + (hi - lo) // 2
-        if values[mid] < target:
-            lo = mid + 1
-        else:
-            hi = mid
-    return lo
+            result.append(0.5 * (span[mid - 1] + span[mid]))
+    return result
 ```
 
-Section 3: Relational Queries and Aggregation Semantics
-```sql
-WITH customer_totals AS (
-    SELECT
-        o.customer_id,
-        COUNT(DISTINCT o.order_id) AS order_count,
-        SUM(li.quantity * li.unit_price_cents) AS gross_cents
-    FROM orders AS o
-    INNER JOIN line_items AS li ON li.order_id = o.order_id
-    WHERE o.status = 'settled'
-      AND o.created_at >= '2026-01-01T00:00:00Z'
-    GROUP BY o.customer_id
-)
-SELECT customer_id, order_count, gross_cents
-FROM customer_totals
-ORDER BY gross_cents DESC, customer_id ASC
-LIMIT 10;
+When benchmarking across launches, counterbalanced block designs such as ABBA or mirrored multi-arm permutations cancel slow thermal drift and boost-clock settling. Recording both the allocated context window and the exact populated input token count prevents mismatched prompt lengths from contaminating throughput tables. Similarly, checking prefix cache counters on every cold prompt probe ensures that retained key-value state never inflates apparent prefill speed.
+
+4. Telemetry Attribution on Virtualized Display Hosts
+On desktop hosts where a single GPU drives both the display compositor and virtualized compute workloads, telemetry must isolate the target adapter by hardware identifier and separate kernel queue overhead from foreign 3D rendering contention. Initial runtime staging allocations occur once when device contexts initialize and stabilize once weights are resident; genuine memory demotion manifests as sustained shared-memory growth while active compute buffers compete for scarce dedicated VRAM.
+
+5. Structured Archive Verification
+Record 0412: subsystem=scheduler, latency_ms=14.28, throughput_tok_s=3540.75, status=nominal, checksum=7f9c12a4.
+Record 0413: subsystem=kv_cache, layout=f16_global_8l, resident_mib=4145.10, status=nominal, checksum=3b81e0d9.
+Record 0414: subsystem=expert_pool, active_experts=8, total_experts=128, visits=48, status=nominal, checksum=9a44d71e.
+Record 0415: subsystem=telemetry, adapter_luid=0x00010646, reserve_mib=1536.0, status=nominal, checksum=c210f55b.
+Record 0416: subsystem=verifier, kld_threshold=0.010, top1_drop_pp_max=0.50, ppl_ratio_max=1.005, status=nominal, checksum=e804b631.
+
+6. Reproducible Experimental Governance
+Every published comparison row should carry its artifact digest, engine commit revision, build recipe hash, operating system and driver ABI, kv encoding, speculative decoding mode, flash-attention state, observed tensor residency class, and sample count. Cross-ABI or approximate text-API measurements remain valuable engineering diagnostics when displayed beside strict same-artifact cohorts, provided they are never silently collapsed into identical ranking buckets. Clear separation between same-session ranked arenas, within-engine release trackers, and A/A calibration baselines lets engineers spot true kernel wins within minutes while guarding against false positives.
+
+7. Extended Numerical & Algorithmic Reference
+Consider a discrete-time control loop sampling hardware utilization at two-second intervals while streaming autoregressive output tokens. Let $x_t$ denote dedicated video memory in mebibytes and $s_t$ denote shared system-backed memory mapped by the compute worker. Under steady-state residency, $x_t$ plateaus once model parameters and static KV buffers are committed, and $s_t$ fluctuates within a narrow band attributable to transient host-to-device staging queues. Under memory oversubscription, the display driver evicts resident allocations into system memory, causing sustained elevation of $s_t$ paired with sharp degradation in inter-token latency percentiles. Tracking the 95th percentile of inter-token latency alongside median decode rate surfaces tail stalls caused by paging or thermal throttling even when mean throughput appears acceptable.
+
+```python
+def pair_log_ratios(base: list[float], cand: list[float]) -> dict[str, float]:
+    import math
+    if len(base) != len(cand) or not base:
+        raise ValueError("paired non-empty sequences required")
+    diffs = [math.log(c / b) for b, c in zip(base, cand) if b > 0 and c > 0]
+    mean_d = sum(diffs) / len(diffs)
+    return {
+        "n_pairs": float(len(diffs)),
+        "geo_ratio": math.exp(mean_d),
+        "pct_change": (math.exp(mean_d) - 1.0) * 100.0,
+    }
 ```
 
-Section 4: Structured Telemetry Schema and Statistical Methodology
-{"schema_version": 2, "design": {"blocks": 2, "order": ["baseline", "candidate", "candidate", "baseline"], "alpha": 0.05, "power": 0.8}, "thresholds": {"decode_delta": 0.03, "prefill_delta": 0.03, "ttft_delta": 0.05, "kld_mean_max": 0.005}}
+8. Prefix Caching, Context Shifting, and Tokenization Invariants
+Prefix caching accelerates multi-turn serving by retaining computed key-value tensors for shared prompt prefixes across consecutive requests. In throughput benchmarking, however, an unrecorded cache hit bypasses quadratic attention prefill and inflates prompt-processing measurements by an order of magnitude. Reliable benchmarks therefore disable prompt caching or verify from per-request engine telemetry that zero prefix tokens were reused on every cold probe. Similarly, automatic context shifting silently drops leading tokens once input plus generation exceeds the allocated slot size, turning an intended 32,768-token probe into an undocumented truncation. Disabling context shift and verifying both the exact token-ID digest and the reported prompt token count prevents silent prompt drift across adapters.
 
-When evaluating two engine revisions on a single workstation, individual token repetitions within a single server launch are pseudo-replicates because they share memory placement, allocator state, and thermal baseline. Valid statistical inference therefore treats the server launch as the unit of replication, pairs baseline and candidate launches inside counterbalanced ABBA blocks, and computes confidence intervals on log-ratios. Two one-sided tests (TOST) separate genuine equivalence within a declared indifference band from an underpowered null result, and every reported summary must publish its minimum detectable effect (MDE) alongside sample counts and environment fingerprints.
+9. Speculative Decoding and Multi-Token Verification
+Draft-and-verify decoding amortizes weight-bandwidth reads by proposing multiple future tokens with a compact draft head or auxiliary model and validating them in a single target forward pass. Because acceptance rates depend strongly on prompt domain, temperature, and sampling parameters, speculative throughput varies widely across workloads even when target hardware utilization is constant. Separating non-speculative base engine cohorts from speculative configurations preserves clean attribution between kernel efficiency improvements and algorithmic acceptance gains. When draft decoding is evaluated explicitly, publishing the accepted-token ratio alongside raw tokens per second clarifies whether speedups stem from higher acceptance or lower verification overhead.
+
+10. Structured Scheduling and Deterministic State Machines
+```python
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class LaunchSlot:
+    launch: int
+    block: int
+    arm: str
+    order_index: int
+
+def build_mirrored_blocks(arms: list[str], blocks: int) -> list[LaunchSlot]:
+    if not arms or blocks < 1:
+        raise ValueError("arms must be non-empty and blocks >= 1")
+    schedule: list[LaunchSlot] = []
+    launch = 0
+    for blk in range(1, blocks + 1):
+        seq = arms if blk % 2 == 1 else list(reversed(arms))
+        for idx, arm in enumerate(seq):
+            launch += 1
+            schedule.append(LaunchSlot(launch=launch, block=blk, arm=arm, order_index=idx))
+    return schedule
+```
+
+11. Empirical Noise Floors and Practical Equivalence Bounds
+Single-machine performance measurements exhibit irreducible run-to-run jitter from operating-system background timers, GPU boost-clock granularity, fan hysteresis, and host memory allocation alignment. Rather than treating every two-percent speed delta as an authentic software regression, an empirical noise registry derived from identical-build A/A calibrations quantifies the observed log-ratio variance for each specific model, context length, KV cache encoding, and backend contract. Comparing candidate deltas against both a practical effect threshold and the calibrated confidence interval separates genuine kernel regressions from environmental drift while keeping short screening runs decisive when large speedups occur.
+
+12. Compiler Flags, Wavefront Occupancy, and Memory Coalescing
+On RDNA4 graphics processors, matrix-multiply-accumulate instructions operate over 32-lane wavefronts with dedicated vector and scalar register files. Excessive register pressure spills intermediate accumulators into scratch memory backed by global VRAM, eroding occupancy and stalls across compute units. Conversely, aggressive tiling of quantized dequantization loads into local data share (LDS) minimizes redundant global fetches when multiple attention heads or routed experts inspect neighboring weight blocks. Microarchitectural regressions frequently appear first at long populated contexts where flash-attention tile scheduling dominates prefill latency, or at short decode lengths where kernel launch overhead and synchronization barriers outweigh arithmetic time.
+
+13. Archive Provenance and Cryptographic Pinning
+```json
+{
+  "schema_version": 2,
+  "artifact": {
+    "filename": "Qwen3.5-9B-Q4_K_M.gguf",
+    "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0",
+    "quantization": "Q4_K_M",
+    "context_length_trained": 262144
+  },
+  "runtime": {
+    "kv_encoding": "f16",
+    "flash_attn": "on",
+    "spec_mode": "off",
+    "residency_class": "gpu_compute_cpu_input_embed"
+  }
+}
+```
+Cryptographic content digests anchor every benchmark claim to an immutable weight file and executable build. Recording separate hashes for the upstream publisher revision, the local GGUF artifact, the compiled server binary or container image, and the pinned prompt bank allows any engineer to reproduce a historical measurement months later without ambiguity about silent upstream updates or local rebuild drift.
+
+End of pinned Autobench Tier 2 reference corpus.

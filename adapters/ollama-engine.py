@@ -30,6 +30,7 @@ from benchmark_workloads import judge_gguf_screen
 from autobench_stats import reps_for_suite
 from harness import bench_prompts, rocm_gguf
 from harness.effective_config import parse_effective_config_with_provenance
+from harness.prompt_bank import PromptBank
 from harness.screen import measure_screen
 
 ROUTER = os.environ.get('AUTOBENCH_ROUTER_CONTAINER', '')
@@ -263,7 +264,8 @@ def _measure_arm(staging: dict, target_key: str, fixture: Path, ctx: int, prefil
                  gpu: str | None = None, *, kv_cache_type: str = 'f16',
                  prefill_repeats: int | None = None, prefill_warmups: int = 0,
                  suite_revision: str | None = None, short_decode_tokens: int = 32,
-                 use_bench_prompts: bool = False, strict_counts: bool = False) -> dict:
+                 use_bench_prompts: bool = False, strict_counts: bool = False,
+                 calibrate_lengths: bool = False, prompt_bank_dir: Path | None = None) -> dict:
     mode = staging.get('mode', 'docker-rocm')
     log_path = run_dir / f'server-{label}.log'
     proc = None
@@ -386,18 +388,46 @@ def _measure_arm(staging: dict, target_key: str, fixture: Path, ctx: int, prefil
                 print(f'SAMPLE {label} {idx} {tps:.3f}', flush=True)
 
         prefills = {}
-        base_text = 'The quick brown fox jumps over the lazy dog. ' * 20000
+        base_text = 'The quick brown fox jumps over the lazy dog. ' * 25000
+        bank_root = prompt_bank_dir or ((run_dir.parents[2] if len(run_dir.parents) > 2 else run_dir) / 'prompt-bank')
+        bank = PromptBank(bank_root)
+        cal_key = f'ollama-{fixture.stem}'
         for length in prefill_lengths:
             if prefill_repeats is not None or suite_revision is not None:
                 warmups, reps = reps_for_suite(length, suite_revision=suite_revision, repeats=prefill_repeats)
             else:
                 warmups, reps = prefill_warmups, 1
 
-            def _make_prompt(tag: str) -> str:
+            def _make_prompt_with_est(tag: str, est_n: int) -> str:
                 if use_bench_prompts:
-                    doc, _ = bench_prompts.document(length, seed=length + hash(tag) % 997, needles=1)
+                    doc, _ = bench_prompts.document(est_n, seed=length + (abs(hash(tag)) % 997), needles=1)
                     return f'[{tag}] {doc}'
-                return f'[{tag}] ' + base_text[:int(length * 4.45)] + '\nAnswer with one word: OK'
+                return f'[{tag}] ' + base_text[:int(est_n * 4.45)] + '\nAnswer with one word: OK'
+
+            est_n = int(length)
+            cal_info: dict | None = None
+            if calibrate_lengths:
+                def _measure_tok(txt: str) -> int:
+                    rr = request('/api/generate', {
+                        'model': 'bench-model', 'prompt': txt, 'stream': False, 'think': False,
+                        'options': {'num_predict': 1, 'temperature': 0, 'top_k': 1, 'seed': 42, 'num_ctx': ctx},
+                    }, timeout=300)
+                    cnt = rr.get('prompt_eval_count')
+                    if cnt is None:
+                        raise RuntimeError('Ollama omitted prompt_eval_count during length calibration')
+                    return int(cnt)
+
+                cal_info = bank.get_or_build_calibrated_text(
+                    cal_key,
+                    length,
+                    lambda n: _make_prompt_with_est(f'cal-{length}', n),
+                    _measure_tok,
+                    variant='bench' if use_bench_prompts else 'fox',
+                )
+                est_n = int(cal_info['estimate_arg'])
+
+            def _make_prompt(tag: str, _est: int = est_n) -> str:
+                return _make_prompt_with_est(tag, _est)
 
             for w in range(warmups):
                 request('/api/generate', {
@@ -593,6 +623,7 @@ def run(job: dict, run_dir: Path) -> None:
                 prefill_warmups=1 if suite_revision else 0, suite_revision=suite_revision,
                 short_decode_tokens=short_decode_tokens, use_bench_prompts=use_bench,
                 strict_counts=bool(profile.get('strict_counts', bool(suite_revision))),
+                calibrate_lengths=bool(profile.get('calibrate_lengths', bool(suite_revision))),
             )
 
         before = _run_one('baseline', 'control-before')

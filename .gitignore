@@ -32,3 +32,4 @@ __pycache__/
 /inkling-16g-hillclimb-20261201-112936/arms/*/launch.json
 /inkling-16g-hillclimb-20261201-112936/
 sources.toml
+local-paths.toml

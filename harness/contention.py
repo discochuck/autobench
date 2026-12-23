@@ -843,3 +843,113 @@ class ArmMonitor:
             report['invalid'] = True
             report['invalid_reasons'].append('macOS reported thermal throttling')
         return report
+
+
+def preflight_telemetry_check(
+    *,
+    is_display: bool = True,
+    min_free_mib: float = 1024.0,
+    max_foreign_3d_pct: float = FOREIGN_3D_UTIL_LIMIT_PCT,
+    sample_wait_s: float = 5.0,
+    platform_kind: str | None = None,
+    gpu_probe_fn: Callable[[], dict[str, Any] | None] | None = None,
+    wddm_samples_fn: Callable[[], list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Fast (~5-10s) live telemetry & contention gate before starting a long GPU run.
+
+    Fails fast if the target GPU cannot be resolved, WDDM counters return no finite dedicated
+    memory sample, foreign 3D utilization exceeds `max_foreign_3d_pct`, or idle VRAM free space
+    cannot satisfy `min_free_mib + display_reserve`.
+    """
+    from harness.environment import detect_platform
+
+    plat = platform_kind or detect_platform()
+    reasons: list[str] = []
+    adapter_luid: str | None = None
+    adapter_name: str | None = None
+    total_mib: float | None = None
+    free_mib: float | None = None
+    used_mib: float | None = None
+    foreign_3d_max = 0.0
+    foreign_vram_max = 0.0
+    n_wddm_samples = 0
+
+    if plat in ('windows', 'wsl'):
+        card = (gpu_probe_fn or windows_gpu)()
+        if not card or card.get('total_mib') is None:
+            reasons.append('Unable to resolve target Windows/WSL GPU adapter via windows_gpu()')
+        else:
+            adapter_luid = card.get('luid')
+            adapter_name = card.get('name')
+            total_mib = float(card['total_mib'])
+            used_mib = float(card.get('used_mib', 0.0))
+            free_mib = float(card.get('free_mib', max(0.0, total_mib - used_mib)))
+
+        samples: list[dict[str, Any]] = []
+        if wddm_samples_fn is not None:
+            samples = list(wddm_samples_fn())
+        else:
+            sampler = WslContentionSampler(adapter_luid=adapter_luid)
+            try:
+                sampler.start()
+                deadline = time.monotonic() + max(2.0, float(sample_wait_s))
+                while time.monotonic() < deadline and len(sampler.samples) < 2:
+                    time.sleep(0.25)
+                samples = sampler.stop()
+            except OSError as exc:
+                reasons.append(f'WDDM telemetry sampler failed to start: {exc}')
+
+        n_wddm_samples = len(samples)
+        if not samples:
+            reasons.append('WDDM preflight collected zero counter samples')
+        else:
+            if not any(s.get('has_adapter_dedicated') or s.get('adapter_dedicated_mib') is not None for s in samples):
+                reasons.append('WDDM preflight returned no finite adapter dedicated VRAM counter')
+            utils = [
+                float(s['foreign_3d_util_pct'])
+                for s in samples
+                if s.get('foreign_3d_util_pct') is not None and math.isfinite(float(s['foreign_3d_util_pct']))
+            ]
+            fvrams = [
+                float(s['foreign_dedicated_mib'])
+                for s in samples
+                if s.get('foreign_dedicated_mib') is not None and math.isfinite(float(s['foreign_dedicated_mib']))
+            ]
+            foreign_3d_max = max(utils) if utils else 0.0
+            foreign_vram_max = max(fvrams) if fvrams else 0.0
+            if foreign_3d_max > max_foreign_3d_pct:
+                reasons.append(
+                    f'Foreign GPU 3D utilization {foreign_3d_max:.1f}% exceeded preflight limit {max_foreign_3d_pct:.1f}%'
+                )
+    else:
+        mem = (gpu_probe_fn or device_memory)() or {}
+        total_mib = float(mem['vram_total_mib']) if mem.get('vram_total_mib') is not None else None
+        free_mib = float(mem['vram_free_mib']) if mem.get('vram_free_mib') is not None else None
+        used_mib = float(mem['vram_used_mib']) if mem.get('vram_used_mib') is not None else None
+        if total_mib is None or free_mib is None:
+            reasons.append(f'Unable to read GPU VRAM telemetry on platform {plat}')
+
+    reserve_mib = compute_reserve_mib(
+        is_display=is_display,
+        foreign_peak_mib=foreign_vram_max or (used_mib or 0.0),
+    )
+    if free_mib is not None and free_mib < (min_free_mib + reserve_mib):
+        reasons.append(
+            f'Insufficient idle GPU VRAM headroom: {free_mib:.0f} MiB free < '
+            f'{min_free_mib + reserve_mib:.0f} MiB ({min_free_mib:.0f} MiB min + {reserve_mib:.0f} MiB reserve)'
+        )
+
+    return {
+        'ok': not reasons,
+        'reasons': reasons,
+        'platform': plat,
+        'adapter_name': adapter_name,
+        'adapter_luid': adapter_luid,
+        'total_mib': round(total_mib, 2) if total_mib is not None else None,
+        'used_mib': round(used_mib, 2) if used_mib is not None else None,
+        'free_mib': round(free_mib, 2) if free_mib is not None else None,
+        'reserve_mib': round(reserve_mib, 2),
+        'foreign_vram_max_mib': round(foreign_vram_max, 2),
+        'foreign_3d_util_max_pct': round(foreign_3d_max, 2),
+        'n_wddm_samples': n_wddm_samples,
+    }

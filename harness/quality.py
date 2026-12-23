@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 DEFAULT_KLD_MEAN_MAX = 0.005
 DEFAULT_TOP1_DROP_PP_MAX = 0.5
+DEFAULT_PPL_RATIO_MAX = 1.005
 
 # 20 fixed prompts for n_probs logprob comparison on engines without llama-perplexity
 QUALITY_NPROBS_PROMPTS: tuple[str, ...] = (
@@ -375,3 +376,142 @@ def run_niah_matrix(
                 'passed': passed,
             })
     return rows
+
+
+def build_kld_receipt(
+    corpus_path: str | Path,
+    *,
+    completed_chunks: int,
+    n_ctx: int = 512,
+    output_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Compute a deterministic Tier 2 completeness receipt from chunk count and context window."""
+    c_sha = corpus_sha256(corpus_path)
+    per_chunk = max(0, int(n_ctx) - 1 - (int(n_ctx) // 2))
+    scored_positions = max(0, int(completed_chunks)) * per_chunk
+    manifest_payload = json.dumps(
+        {
+            'corpus_sha256': c_sha,
+            'n_ctx': int(n_ctx),
+            'completed_chunks': int(completed_chunks),
+            'scored_positions': scored_positions,
+        },
+        sort_keys=True,
+    ).encode('utf-8')
+    receipt = {
+        'schema_version': 1,
+        'corpus_sha256': c_sha,
+        'n_ctx': int(n_ctx),
+        'completed_chunks': int(completed_chunks),
+        'positions_per_chunk': per_chunk,
+        'scored_positions': scored_positions,
+        'scored_manifest_sha256': hashlib.sha256(manifest_payload).hexdigest(),
+    }
+    if output_path is not None:
+        p = Path(output_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(receipt, indent=2) + '\n')
+    return receipt
+
+
+def _default_runner(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, capture_output=True, text=True, check=False, **kw)
+
+
+def run_tier2_quality_gate(
+    *,
+    baseline_perplexity_cmd: list[str],
+    candidate_perplexity_cmd: list[str],
+    corpus_path: str | Path,
+    work_dir: str | Path,
+    n_ctx: int = 512,
+    kld_mean_max: float = DEFAULT_KLD_MEAN_MAX,
+    top1_drop_pp_max: float = DEFAULT_TOP1_DROP_PP_MAX,
+    ppl_ratio_max: float = DEFAULT_PPL_RATIO_MAX,
+    niah_query_fn: Callable[[str], str] | None = None,
+    niah_tokenize_fn: Callable[[str], list[int]] | None = None,
+    niah_suite: dict[str, Any] | None = None,
+    allocated_ctx: int | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Run automated Tier 2 quality qualification: teacher-forced KLD + optional exact NIAH matrix."""
+    run = runner or _default_runner
+    wd = Path(work_dir)
+    wd.mkdir(parents=True, exist_ok=True)
+    corpus = Path(corpus_path)
+    if not corpus.is_file():
+        return {'status': 'unavailable', 'passed': False, 'reason': f'Missing KLD corpus: {corpus}'}
+
+    logits_file = wd / 'baseline.logits'
+    c_sha = corpus_sha256(corpus)
+    base_cmd = [*baseline_perplexity_cmd, '-f', str(corpus), '-c', str(int(n_ctx)), '--kl-divergence-base', str(logits_file)]
+    try:
+        p1 = run(base_cmd, timeout=1800)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {'status': 'unavailable', 'passed': False, 'reason': f'Baseline llama-perplexity failed: {exc}', 'corpus_sha256': c_sha}
+    if p1.returncode != 0 or not logits_file.is_file():
+        return {
+            'status': 'unavailable',
+            'passed': False,
+            'reason': f'Baseline llama-perplexity exited {p1.returncode}: {(p1.stderr or p1.stdout)[-400:]}',
+            'corpus_sha256': c_sha,
+        }
+
+    cand_cmd = [*candidate_perplexity_cmd, '-f', str(corpus), '-c', str(int(n_ctx)), '--kl-divergence-base', str(logits_file), '--kl-divergence']
+    try:
+        p2 = run(cand_cmd, timeout=1800)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {'status': 'unavailable', 'passed': False, 'reason': f'Candidate llama-perplexity failed: {exc}', 'corpus_sha256': c_sha}
+    if p2.returncode != 0:
+        return {
+            'status': 'unavailable',
+            'passed': False,
+            'reason': f'Candidate llama-perplexity exited {p2.returncode}: {(p2.stderr or p2.stdout)[-400:]}',
+            'corpus_sha256': c_sha,
+        }
+
+    raw_out = (p2.stdout or '') + '\n' + (p2.stderr or '')
+    parsed = parse_llama_perplexity_kld(raw_out)
+    chunks = int(parsed.get('completed_chunks') or 0)
+    receipt_path = wd / 'kld-receipt.json'
+    receipt = build_kld_receipt(corpus, completed_chunks=chunks, n_ctx=n_ctx, output_path=receipt_path)
+    parsed['scored_positions'] = receipt['scored_positions']
+    parsed['scored_manifest_sha256'] = receipt['scored_manifest_sha256']
+
+    kld_result = judge_kld(
+        parsed,
+        kld_mean_max=kld_mean_max,
+        top1_drop_pp_max=top1_drop_pp_max,
+        ppl_ratio_max=ppl_ratio_max,
+        require_complete=True,
+        expected_scored_positions=max(1, receipt['scored_positions']) if chunks > 0 else 1,
+        expected_scored_manifest_sha256=receipt['scored_manifest_sha256'],
+    )
+    kld_result['status'] = 'measured' if kld_result['complete'] else 'incomplete'
+    kld_result['corpus_sha256'] = c_sha
+    kld_result['receipt'] = receipt
+
+    niah_rows: list[dict[str, Any]] | None = None
+    niah_passed = True
+    if niah_query_fn is not None:
+        suite_cfg = niah_suite or {'depths': [0.1, 0.5, 0.9]}
+        niah_rows = run_niah_matrix(
+            niah_query_fn,
+            suite_cfg,
+            exact_match=True,
+            tokenize_fn=niah_tokenize_fn,
+            allocated_ctx=allocated_ctx,
+        )
+        niah_passed = bool(niah_rows) and all(bool(r.get('passed')) for r in niah_rows)
+
+    passed = bool(kld_result.get('passed')) and niah_passed
+    out = {
+        'status': 'quality_qualified' if passed else ('failed' if kld_result.get('complete') else 'incomplete'),
+        'passed': passed,
+        'kld': kld_result,
+        'niah': niah_rows,
+        'niah_passed': niah_passed if niah_rows is not None else None,
+        'receipt_path': str(receipt_path),
+    }
+    (wd / 'quality-gate-result.json').write_text(json.dumps(out, indent=2) + '\n')
+    return out

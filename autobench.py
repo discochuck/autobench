@@ -134,10 +134,58 @@ def _resolve_argv(argv, base_dir):
     return resolved
 
 
+def _deep_merge_dict(base, override):
+    merged = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge_dict(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def _apply_local_overlay(config, overlay):
+    merged = dict(config)
+    for key, val in overlay.items():
+        if key == 'profiles':
+            continue
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_dict(merged[key], val)
+        else:
+            merged[key] = val
+    prof_overrides = overlay.get('profiles')
+    if isinstance(prof_overrides, dict):
+        updated_profiles = []
+        for raw in merged.get('profiles', []):
+            pid = raw.get('profile_id')
+            if pid and isinstance(prof_overrides.get(pid), dict):
+                updated_profiles.append(_deep_merge_dict(raw, prof_overrides[pid]))
+            else:
+                updated_profiles.append(dict(raw))
+        merged['profiles'] = updated_profiles
+    return merged
+
+
 def load_config(path):
-    """Load sources.toml, expanding [defaults.<template>] and relative adapter paths."""
+    """Load sources.toml or profiles.toml (+ optional local-paths.toml overlay)."""
     path = Path(path).expanduser().resolve()
+    if not path.is_file() and path.name == 'sources.toml':
+        fallback = path.parent / 'profiles.toml'
+        if fallback.is_file():
+            path = fallback
     config = tomllib.loads(path.read_text())
+    local_ref = config.get('local_paths')
+    overlay_path = None
+    if isinstance(local_ref, str) and local_ref.strip():
+        cand = Path(local_ref).expanduser()
+        overlay_path = cand if cand.is_absolute() else (path.parent / cand)
+    elif path.name == 'profiles.toml':
+        cand = path.parent / 'local-paths.toml'
+        if cand.is_file():
+            overlay_path = cand
+    if overlay_path and overlay_path.is_file():
+        overlay = tomllib.loads(overlay_path.read_text())
+        config = _apply_local_overlay(config, overlay)
     defaults = config.get('defaults', {})
     default_model = config.get('default_model', {})
     base_dir = path.parent
@@ -147,8 +195,8 @@ def load_config(path):
         if template := raw.get('template'):
             if template not in defaults:
                 raise ValueError(f'Unknown profile template {template!r}')
-            profile.update(defaults[template])
-        profile.update({k: v for k, v in raw.items() if k != 'template'})
+            profile = _deep_merge_dict(profile, defaults[template])
+        profile = _deep_merge_dict(profile, {k: v for k, v in raw.items() if k != 'template'})
         if default_model and not profile.get('model_file'):
             if 'fixture' not in profile and default_model.get('fixture'):
                 profile['fixture'] = default_model['fixture']
@@ -1200,6 +1248,14 @@ def _notify_run_complete(state, job_id, job, summary, run):
             resp.read(1024)
         _mark_notified(state, marker)
         return True
+    except HTTPError as err:
+        # Permanent 4xx client errors (except 408 timeout / 429 rate-limit) must not retry forever.
+        if 400 <= int(err.code) < 500 and int(err.code) not in (408, 429):
+            _mark_notified(state, marker)
+            print(f'Webhook permanently suppressed for {job_id[:8]} (HTTP {err.code}): {err}')
+            return False
+        print(f'Webhook notification failed for {job_id[:8]} (HTTP {err.code}): {err}')
+        return False
     except OSError as err:
         print(f'Webhook notification failed for {job_id[:8]}: {err}')
         return False
@@ -1827,7 +1883,10 @@ def cmd_retry(db, args):
 
 
 def cmd_enqueue(db, config, args):
-    profile = _select_runnable_profile(config, args.profile)
+    profile = dict(_select_runnable_profile(config, args.profile))
+    tier = getattr(args, 'tier', None)
+    if tier:
+        profile['screening_tier'] = tier
     source_key = profile.get('watch')
     rows = db.execute('SELECT source, identity, payload FROM releases').fetchall()
     matching_releases = [
@@ -1862,7 +1921,8 @@ def cmd_enqueue(db, config, args):
     with db:
         db.execute('INSERT OR REPLACE INTO jobs VALUES (?, ?, ?, ?)',
                    (job_id, json.dumps(job), 'queued', time.time()))
-    print(f'queued {job_id[:8]}  {key}  {release.get("label")} ({release.get("revision")[:12]})')
+    tier_note = f' [tier={tier}]' if tier else ''
+    print(f'queued {job_id[:8]}  {key}  {release.get("label")} ({release.get("revision")[:12]}){tier_note}')
 
 
 def plan_bisect_step(db, job, status, *, max_steps=None, commit_lister=None):
@@ -2070,6 +2130,138 @@ def _execute_ab(args, state_dir, model_path, out_dir, runner, lease_factory):
     return out_dir, recipe
 
 
+def cmd_arena(config, state, args):
+    """Run a counterbalanced cross-engine arena for a track and publish cards + leaderboard."""
+    from harness.arena import run_arena
+    out_dir = Path(args.output).expanduser().resolve() if args.output else None
+    payload = run_arena(
+        config,
+        state,
+        args.track,
+        profile_ids=args.profiles or None,
+        blocks=args.blocks,
+        tier=args.tier,
+        decode_tokens=args.decode_tokens,
+        dry_run=bool(args.dry_run),
+        skip_preflight=bool(args.skip_preflight),
+        out_dir=out_dir,
+        update_leaderboard=not bool(args.no_leaderboard),
+    )
+    if args.dry_run:
+        print(json.dumps(payload, indent=2))
+        return payload
+    exp_dir = out_dir or (state / 'arenas' / payload['ranked_experiment_id'])
+    print(f"Arena {payload['ranked_experiment_id']} complete ({payload['track_id']}, tier={payload['tier']}, blocks={payload['blocks']})")
+    for arm in payload['arms']:
+        print(
+            f"  {arm['profile_id']:<34}  status={arm['status']:<16}  "
+            f"res={arm['residency_class']:<27}  peak={arm.get('gpu_peak_mib')} MiB  "
+            f"pp32k={arm.get('prefill_32k')}  tg32k={arm.get('decode_32k')}"
+        )
+    print(f"Report:  {exp_dir / 'REPORT.md'}")
+    print(f"Receipt: {exp_dir / 'arena-result.json'}")
+    return payload
+
+
+def _build_perplexity_argv(runtime_path, model_path, work_dir, corpus_path, *, image=None, gpu_layers=99, extra_flags=None):
+    """Build native or ROCm-Docker argv invoking llama-perplexity with matching host/container paths."""
+    rt = Path(runtime_path).expanduser().resolve()
+    bin_path = rt if rt.is_file() else (rt / 'llama-perplexity')
+    rt_dir = bin_path.parent
+    model = Path(model_path).expanduser().resolve()
+    wd = Path(work_dir).expanduser().resolve()
+    corp = Path(corpus_path).expanduser().resolve()
+    flags = ['-m', str(model), '-ngl', str(int(gpu_layers)), *(extra_flags or [])]
+    if not image:
+        return [str(bin_path), *flags]
+    mounts = []
+    seen = set()
+    for host_dir, mode in (
+        (rt_dir, 'ro'),
+        (model.parent, 'ro'),
+        (corp.parent, 'ro'),
+        (wd, 'rw'),
+    ):
+        key = str(host_dir)
+        if key not in seen or mode == 'rw':
+            seen.add(key)
+            mounts.extend(['-v', f'{key}:{key}:{mode}'])
+    cmd = ['docker', 'run', '--rm', '--ipc=host']
+    if Path('/dev/dxg').exists():
+        cmd.extend([
+            '--device=/dev/dxg',
+            '-e', 'HSA_ENABLE_DXG_DETECTION=1',
+            '-v', '/usr/lib/wsl/lib/libdxcore.so:/usr/lib/libdxcore.so:ro',
+        ])
+    elif Path('/dev/kfd').exists():
+        cmd.extend(['--device=/dev/kfd', '--device=/dev/dri'])
+    cmd.extend([
+        '-e', f'LD_LIBRARY_PATH={rt_dir}:/opt/rocm/lib:/usr/lib/wsl/lib',
+        *mounts,
+        '--entrypoint', str(bin_path),
+        image,
+        *flags,
+    ])
+    return cmd
+
+
+def cmd_quality_gate(config, state, args):
+    """Run automated Tier 2 KLD (+ optional exact NIAH) quality gate between two runtimes."""
+    from harness.quality import run_tier2_quality_gate
+    profile = _select_runnable_profile(config, args.profile)
+    pid = profile.get('profile_id') or args.profile
+    model_path = Path(args.model or profile.get('fixture') or '').expanduser().resolve()
+    if not model_path.is_file():
+        raise SystemExit(f'Model fixture not found: {model_path}')
+    corpus_path = Path(args.corpus).expanduser().resolve()
+    if not corpus_path.is_file():
+        raise SystemExit(f'KLD corpus not found: {corpus_path}')
+
+    ts = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    work_dir = Path(args.output).expanduser().resolve() if args.output else (state / 'quality-gates' / f'{pid}-{ts}')
+    work_dir.mkdir(parents=True, exist_ok=True)
+    image = None if args.native else (args.image or profile.get('image') or (profile.get('baseline') or {}).get('image'))
+    gpu_layers = int(args.gpu_layers if args.gpu_layers is not None else profile.get('gpu_layers', 99))
+    extra_flags = list(args.extra_flag or [])
+    if not extra_flags and profile.get('default_engine_flags'):
+        for tok in profile['default_engine_flags']:
+            extra_flags.append(str(tok))
+
+    base_cmd = _build_perplexity_argv(
+        args.baseline_runtime, model_path, work_dir, corpus_path,
+        image=image, gpu_layers=gpu_layers, extra_flags=extra_flags,
+    )
+    cand_cmd = _build_perplexity_argv(
+        args.candidate_runtime, model_path, work_dir, corpus_path,
+        image=image, gpu_layers=gpu_layers, extra_flags=extra_flags,
+    )
+    res = run_tier2_quality_gate(
+        baseline_perplexity_cmd=base_cmd,
+        candidate_perplexity_cmd=cand_cmd,
+        corpus_path=corpus_path,
+        work_dir=work_dir,
+        n_ctx=int(args.n_ctx),
+        kld_mean_max=float(args.kld_max),
+        top1_drop_pp_max=float(args.top1_drop_max),
+        ppl_ratio_max=float(args.ppl_ratio_max),
+    )
+    kld = res.get('kld') or {}
+    print(f"Quality gate [{pid}]: status={res['status']}  passed={res['passed']}")
+    print(
+        f"  kld_mean={kld.get('kld_mean')}  top1={kld.get('top1_agreement')}  "
+        f"ppl_ratio={kld.get('ppl_ratio')}  chunks={(kld.get('receipt') or {}).get('completed_chunks')}  "
+        f"scored_positions={(kld.get('receipt') or {}).get('scored_positions')}"
+    )
+    if kld.get('reasons'):
+        print('  reasons:', '; '.join(kld['reasons']))
+    if res.get('reason'):
+        print('  error:', res['reason'])
+    print(f"Result:  {work_dir / 'quality-gate-result.json'}")
+    if not res.get('passed') and not args.no_fail:
+        raise SystemExit(2)
+    return res
+
+
 def cmd_calibrate(db, config, args):
     """Queue an A/A baseline calibration job to populate/refresh noise-registry.json."""
     matched = _select_runnable_profile(config, args.profile)
@@ -2154,6 +2346,37 @@ def main():
     p_enqueue.add_argument('--baseline', action='store_true', help='Queue a pinned baseline repeatability run')
     p_enqueue.add_argument('--revision', help='Explicit 40-char commit SHA (defaults to latest observed)')
     p_enqueue.add_argument('--label', help='Optional label when supplying a baseline or unobserved revision')
+    p_enqueue.add_argument('--tier', choices=['fast', 'full', 'short'], default=None,
+                           help='Screening cadence tier override (fast: 4K/16K/32K, full: all lengths)')
+
+    p_arena = sub.add_parser('arena', help='Run a counterbalanced cross-engine arena for a track')
+    p_arena.add_argument('track', help='Track ID (e.g. track1_qwen35_36k, track2a_inkling2_q2kxl_32k)')
+    p_arena.add_argument('--profiles', nargs='+', default=None, help='Explicit subset of profile_ids to pit head-to-head')
+    p_arena.add_argument('--blocks', type=int, default=1, help='Number of mirrored counterbalanced blocks (default: 1)')
+    p_arena.add_argument('--tier', choices=['fast', 'full', 'short'], default='fast', help='Screening tier (default: fast)')
+    p_arena.add_argument('--decode-tokens', type=int, default=64, help='Decode tokens per probe (default: 64)')
+    p_arena.add_argument('--dry-run', action='store_true', help='Print counterbalanced schedule without running GPU workloads')
+    p_arena.add_argument('--skip-preflight', action='store_true', help='Skip 10s telemetry preflight gate')
+    p_arena.add_argument('--no-leaderboard', action='store_true', help='Skip updating LEADERBOARD.md')
+    p_arena.add_argument('--output', default=None, help='Custom output directory for arena results & cards')
+
+    p_qg = sub.add_parser('quality-gate', help='Run automated Tier 2 KLD quality gate between two llama-perplexity runtimes')
+    p_qg.add_argument('profile', help='Profile ID or substring supplying model & default flags')
+    p_qg.add_argument('--baseline-runtime', required=True, help='Path to baseline llama-perplexity binary or directory')
+    p_qg.add_argument('--candidate-runtime', required=True, help='Path to candidate llama-perplexity binary or directory')
+    p_qg.add_argument('--model', default=None, help='Override GGUF model path')
+    p_qg.add_argument('--corpus', default=str(Path(__file__).resolve().parent / 'suites' / 'kld-corpus.txt'),
+                      help='Pinned held-out KLD corpus path')
+    p_qg.add_argument('--n-ctx', type=int, default=512, help='Context chunk size for llama-perplexity (default: 512)')
+    p_qg.add_argument('--kld-max', type=float, default=0.005, help='Max mean KLD threshold (default: 0.005)')
+    p_qg.add_argument('--top1-drop-max', type=float, default=0.5, help='Max top-1 drop in pp (default: 0.5)')
+    p_qg.add_argument('--ppl-ratio-max', type=float, default=1.005, help='Max PPL ratio (default: 1.005)')
+    p_qg.add_argument('--image', default=None, help='Docker image for containerized execution')
+    p_qg.add_argument('--native', action='store_true', help='Run llama-perplexity directly on host instead of Docker')
+    p_qg.add_argument('--gpu-layers', type=int, default=None, help='GPU layers (-ngl)')
+    p_qg.add_argument('--extra-flag', action='append', default=None, help='Extra flag passed to llama-perplexity')
+    p_qg.add_argument('--output', default=None, help='Custom output directory for KLD receipt & result')
+    p_qg.add_argument('--no-fail', action='store_true', help='Exit 0 even if quality gate fails')
 
     p_ab = sub.add_parser('ab', help='Run a standalone A/B screen between two refs on a local GGUF')
     p_ab.add_argument('old_ref', help='Baseline commit SHA or ref')
@@ -2219,6 +2442,12 @@ def main():
         return
     state = args.state.expanduser().resolve()
     state.mkdir(parents=True, exist_ok=True)
+    if args.action == 'arena':
+        cmd_arena(config, state, args)
+        return
+    if args.action == 'quality-gate':
+        cmd_quality_gate(config, state, args)
+        return
     inventory_file = state / 'inventory.json'
     stale_inventory = not inventory_file.exists() or time.time() - inventory_file.stat().st_mtime > 86400
     if args.action == 'inventory' or (args.action == 'poll' and stale_inventory):

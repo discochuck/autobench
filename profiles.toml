@@ -1,0 +1,236 @@
+# Tracked, portable Autobench baseline profile contracts (suite_revision 2026.12-r2).
+# Machine-local model, archive, and binary paths live in gitignored `local-paths.toml`.
+
+local_paths = "local-paths.toml"
+publisher_watch = false
+scan_documents = false
+poll_pending = false
+poll_unprofiled = false
+poll_workers = 6
+latest_only = true
+
+[channels]
+"github.com/ggml-org/llama.cpp" = "stable_git_tag"
+"github.com/mw00/project-maya" = "stable_git_tag"
+"github.com/prismml-eng/llama.cpp" = "stable_git_tag"
+"github.com/opensensenova/llama.cpp" = "git_branch"
+"github.com/ikawrakow/ik_llama.cpp" = "git_branch"
+"github.com/niko1221/strata" = "stable_git_tag"
+"github.com/rustingstudio/rustingstrata" = "stable_git_tag"
+"github.com/ollama/ollama" = "stable_git_tag"
+
+[defaults.llama_engine]
+freeze_attempt = true
+gpu_layers = 99
+suite_revision = '2026.12-r2'
+context_size = 131072
+prefill_lengths = [4096, 8192, 16384, 32768, 65536, 130048]
+prefill_repeats = 3
+decode_tokens = 128
+context_decode_tokens = 64
+kv_encoding = 'f16'
+spec_mode = 'off'
+os_driver_abi = 'linux-wsl2-rocm'
+default_engine_flags = ['--flash-attn', 'on', '--cache-type-k', 'f16', '--cache-type-v', 'f16']
+prepare = ['/usr/bin/python3', 'adapters/llama-engine.py']
+command = ['/usr/bin/python3', 'adapters/gguf-model.py', 'run']
+
+[defaults.prism_engine]
+freeze_attempt = true
+gpu_layers = 99
+suite_revision = '2026.12-r2'
+context_size = 131072
+prefill_lengths = [4096, 8192, 16384, 32768, 65536, 130048]
+prefill_repeats = 3
+decode_tokens = 128
+context_decode_tokens = 64
+kv_encoding = 'f16'
+spec_mode = 'off'
+os_driver_abi = 'linux-wsl2-rocm'
+default_engine_flags = ['--flash-attn', 'on', '--cache-type-k', 'f16', '--cache-type-v', 'f16']
+prepare = ['/usr/bin/python3', 'adapters/prism-engine.py']
+command = ['/usr/bin/python3', 'adapters/gguf-model.py', 'run']
+
+[defaults.maya_ik2_engine]
+freeze_attempt = true
+suite_revision = '2026.12-r2'
+context_size = 36864
+prefill_lengths = [4096, 8192, 16384, 32768]
+prefill_repeats = 3
+decode_tokens = 128
+context_decode_tokens = 64
+kv_encoding = 'fp16'
+spec_mode = 'off'
+os_driver_abi = 'linux-wsl2-rocm'
+cohort_kind = 'strict_same_artifact'
+prepare = ['/usr/bin/python3', 'adapters/maya-ik2-engine.py', 'prepare']
+command = ['/usr/bin/python3', 'adapters/maya-ik2-engine.py', 'run']
+
+[defaults.strata_engine]
+freeze_attempt = true
+suite_revision = '2026.12-r2'
+context_size = 65536
+prefill_lengths = [4096, 8192, 16384, 32768, 64512]
+prefill_repeats = 3
+decode_tokens = 128
+context_decode_tokens = 64
+kv_encoding = 'fp16'
+draft_mode = 'off'
+spec_mode = 'off'
+os_driver_abi = 'windows-native-hip'
+engine_flags = ['--chunk', '256', '--kv', 'fp16', '--kv-offload', 'off', '--vram-reserve-mib', '2048']
+prepare = ['/usr/bin/python3', 'adapters/strata-engine.py', 'prepare']
+command = ['/usr/bin/python3', 'adapters/strata-engine.py', 'run']
+
+[defaults.rustingstrata_engine]
+freeze_attempt = true
+suite_revision = '2026.12-r2'
+context_size = 131072
+prefill_lengths = [4096, 8192, 16384, 32768, 65536, 130048]
+prefill_repeats = 3
+decode_tokens = 128
+context_decode_tokens = 64
+kv_encoding = 'f16'
+spec_mode = 'off'
+os_driver_abi = 'linux-wsl2-rocm'
+cohort_kind = 'approximate_text_api'
+default_engine_flags = ['--kv', 'f16']
+prepare = ['/usr/bin/python3', 'adapters/rustingstrata-engine.py', 'prepare']
+command = ['/usr/bin/python3', 'adapters/rustingstrata-engine.py', 'run']
+
+[defaults.ollama_engine]
+freeze_attempt = true
+suite_revision = '2026.12-r2'
+context_size = 131072
+prefill_lengths = [4096, 8192, 16384, 32768, 65536, 130048]
+prefill_repeats = 3
+decode_tokens = 128
+context_decode_tokens = 64
+kv_cache_type = 'f16'
+kv_encoding = 'f16'
+spec_mode = 'off'
+os_driver_abi = 'windows-native-hip'
+cohort_kind = 'approximate_text_api'
+prepare = ['/usr/bin/python3', 'adapters/ollama-engine.py', 'prepare']
+command = ['/usr/bin/python3', 'adapters/ollama-engine.py', 'run']
+
+# --- Track 1: Qwen3.5-9B-Q4_K_M (128K f16 KV & 36K common cohort) ---
+
+[[profiles]]
+profile_id = 'llama-cpp-qwen35-128k-f16'
+track_id = 'track1_qwen35_128k'
+template = "llama_engine"
+watch = 'github.com/ggml-org/llama.cpp'
+workload = "llama.cpp ROCm 128K A/B with Qwen3.5-9B-Q4_K_M (f16 KV)"
+baseline = {revision = "b1b770d90d94cad9e9ea5b993bdbc383a522fb28", model_sha256 = "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8"}
+
+[[profiles]]
+profile_id = 'prism-qwen35-128k-f16'
+track_id = 'track1_qwen35_128k'
+template = "prism_engine"
+watch = 'github.com/prismml-eng/llama.cpp'
+tag_pattern = 'prism-b[0-9]+-[a-f0-9]{7}'
+workload = 'Prism ROCm 128K A/B with Qwen3.5-9B-Q4_K_M (f16 KV)'
+baseline = {revision = 'e8fd209c975c80aa7fb36a8423571ff3b1b7e955', model_sha256 = '03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8'}
+
+[[profiles]]
+profile_id = 'sensenova-qwen35-128k-f16'
+track_id = 'track1_qwen35_128k'
+template = "llama_engine"
+watch = 'github.com/opensensenova/llama.cpp'
+branch = 'master'
+workload = 'SenseNova llama.cpp fork 128K A/B with Qwen3.5-9B-Q4_K_M (f16 KV)'
+baseline = {revision = '24ea7bb78410e0f0f7bbb362e37c60cd9ecfc761', model_sha256 = '03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8'}
+
+[[profiles]]
+profile_id = 'llama-cpp-qwen35-36k-f16'
+track_id = 'track1_qwen35_36k'
+template = "llama_engine"
+watch = 'github.com/ggml-org/llama.cpp'
+workload = "llama.cpp ROCm 36K common-cohort A/B with Qwen3.5-9B-Q4_K_M (f16 KV)"
+context_size = 36864
+prefill_lengths = [4096, 8192, 16384, 32768]
+baseline = {revision = "b1b770d90d94cad9e9ea5b993bdbc383a522fb28", model_sha256 = "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8"}
+
+[[profiles]]
+profile_id = 'ik-llama-qwen35-36k-f16'
+track_id = 'track1_qwen35_36k'
+template = "llama_engine"
+watch = 'github.com/ikawrakow/ik_llama.cpp'
+branch = 'main'
+workload = 'ik_llama.cpp ROCm 36K common-cohort A/B with Qwen3.5-9B-Q4_K_M (f16 KV)'
+context_size = 36864
+gpu_targets = 'gfx1201'
+prefill_lengths = [4096, 8192, 16384, 32768]
+baseline = {revision = 'acb18b1da8df7cbaf76203da4d7a28c0574883e7', model_sha256 = '03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8'}
+
+# --- Track 2A: Inkling-2-Mini-UD-Q2_K_XL (36K shared-GGUF bridge) ---
+
+[[profiles]]
+profile_id = 'llama-cpp-inkling2-q2kxl-32k-f16'
+track_id = 'track2a_inkling2_q2kxl_32k'
+template = "llama_engine"
+watch = 'github.com/ggml-org/llama.cpp'
+workload = "llama.cpp ROCm Track 2A shared-GGUF 32K A/B with Inkling-2-Mini-UD-Q2_K_XL (f16 KV)"
+context_size = 36864
+prefill_lengths = [4096, 8192, 16384, 32768]
+baseline = {revision = "0c602eb629d974b6aa6642bb83a98a49a2a172c3", model_sha256 = "b42841608ea380ddde5a3f1125081357128a3c71b80d006246de4e31292fc6c1"}
+
+[[profiles]]
+profile_id = 'maya-ik2-inkling2-q2kxl-32k-f16'
+track_id = 'track2a_inkling2_q2kxl_32k'
+template = "maya_ik2_engine"
+watch = 'github.com/mw00/project-maya'
+workload = "Project Maya v1.2.19 ROCm Track 2A shared-GGUF 32K A/B with Inkling-2-Mini-UD-Q2_K_XL (fp16 KV)"
+baseline = {revision = "114b361d73044f9fe7c8d1d6aecc5a13f784b021", model_sha256 = "b42841608ea380ddde5a3f1125081357128a3c71b80d006246de4e31292fc6c1"}
+
+[[profiles]]
+profile_id = 'strata-inkling2-q2kxl-32k-f16'
+track_id = 'track2a_inkling2_q2kxl_32k'
+template = "strata_engine"
+watch = 'github.com/niko1221/strata'
+workload = "Windows HIP Strata Track 2A shared-GGUF 32K no-draft A/B with Inkling-2-Mini-UD-Q2_K_XL (fp16 KV)"
+shape = 'inkling2'
+context_size = 36864
+prefill_lengths = [4096, 8192, 16384, 32768]
+baseline = {revision = '4560d03793482ef367294cfbd86a4df8d5679e72', tag = 'v0.2.23', model_sha256 = 'b42841608ea380ddde5a3f1125081357128a3c71b80d006246de4e31292fc6c1'}
+
+# --- Approximate / Cross-ABI & Track 2B profiles ---
+
+[[profiles]]
+profile_id = 'rustingstrata-qwen35-128k-f16'
+track_id = 'track1_qwen35_128k_approx'
+template = "rustingstrata_engine"
+watch = 'github.com/rustingstudio/rustingstrata'
+workload = "RustingStrata ROCm HIP 128K A/B with Qwen3.5-9B-Q4_K_M (f16 KV)"
+baseline = {revision = '520799448cf3290624ddbd459a11b4965a1bc905', tag = 'v1.5.0', model_sha256 = '03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8'}
+
+[[profiles]]
+profile_id = 'ollama-qwen35-128k-f16'
+track_id = 'track1_qwen35_128k_approx'
+template = "ollama_engine"
+watch = 'github.com/ollama/ollama'
+workload = "Windows-native HIP Ollama 128K A/B with Qwen3.5-9B-Q4_K_M (f16 KV)"
+baseline = {revision = 'e0e730131950d51c7a75b4381237212d9d1652e1', tag = 'v0.40.21', model_sha256 = '03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8'}
+
+[[profiles]]
+profile_id = 'strata-inkling2-sq10-64k-nodraft'
+track_id = 'track2b_inkling2_config'
+template = "strata_engine"
+watch = 'github.com/niko1221/strata'
+workload = "Windows HIP Strata 64K no-draft A/B with Inkling-2-Mini SQ-10 (fp16 KV)"
+shape = 'inkling2'
+baseline = {revision = '4560d03793482ef367294cfbd86a4df8d5679e72', tag = 'v0.2.23', model_sha256 = 'ac4d452ad03e4930abd9d46f9c5eec22b2f75a1da45a1e49bd24ccd58b065934'}
+
+[[profiles]]
+profile_id = 'strata-inkling2-q2kxl-32k-fp8'
+track_id = 'track2b_inkling2_config'
+template = "strata_engine"
+watch = 'github.com/niko1221/strata'
+workload = "Windows HIP Strata 32K no-draft A/B with Inkling-2-Mini-UD-Q2_K_XL (--chunk 256, fp8 KV)"
+shape = 'inkling2'
+context_size = 36864
+prefill_lengths = [4096, 8192, 16384, 32768]
+kv_encoding = 'fp8'
+engine_flags = ['--chunk', '256', '--kv', 'fp8', '--kv-offload', 'off', '--vram-reserve-mib', '2048']
+baseline = {revision = '4560d03793482ef367294cfbd86a4df8d5679e72', tag = 'v0.2.23', model_sha256 = 'b42841608ea380ddde5a3f1125081357128a3c71b80d006246de4e31292fc6c1'}
