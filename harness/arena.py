@@ -332,7 +332,29 @@ def _run_maya_ik2_launch(
 
 WIN_CURL = '/mnt/c/Windows/System32/curl.exe'
 WIN_TASKKILL = '/mnt/c/Windows/System32/taskkill.exe'
-OLLAMA_BENCH_ROOT = Path('/mnt/c/Users/chuck/ollama-bench')
+
+
+def _ollama_bench_root(profile: dict[str, Any] | None = None) -> Path:
+    if profile and profile.get('ollama_bench_root'):
+        return Path(str(profile['ollama_bench_root'])).expanduser()
+    if env_root := os.environ.get('AUTOBENCH_OLLAMA_BENCH_ROOT'):
+        return Path(env_root).expanduser()
+    win_cmd = Path('/mnt/c/Windows/System32/cmd.exe')
+    if win_cmd.is_file():
+        try:
+            win_home = subprocess.check_output(
+                [str(win_cmd), '/c', 'echo %USERPROFILE%'],
+                text=True, stderr=subprocess.DEVNULL, timeout=5,
+            ).strip()
+            if win_home and not win_home.startswith('%'):
+                wsl_home = subprocess.check_output(
+                    ['wslpath', '-u', win_home], text=True, stderr=subprocess.DEVNULL, timeout=5,
+                ).strip()
+                if wsl_home:
+                    return Path(wsl_home) / 'ollama-bench'
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return Path.home() / '.cache' / 'autobench' / 'ollama-bench'
 
 
 def _win_path(path: Path) -> str:
@@ -353,15 +375,16 @@ def _resolve_ollama_exe(profile: dict[str, Any]) -> Path:
     baseline = profile.get('baseline') or {}
     if baseline.get('exe') and Path(baseline['exe']).is_file():
         return Path(baseline['exe']).resolve()
+    bench_root = _ollama_bench_root(profile)
     tag = str(baseline.get('tag') or '').strip()
     if tag:
-        cand = OLLAMA_BENCH_ROOT / tag / 'ollama.exe'
+        cand = bench_root / tag / 'ollama.exe'
         if cand.is_file():
             return cand
-    found = sorted(OLLAMA_BENCH_ROOT.glob('v*/ollama.exe'))
+    found = sorted(bench_root.glob('v*/ollama.exe'))
     if found:
         return found[-1]
-    raise FileNotFoundError(f'No Windows ollama.exe found under {OLLAMA_BENCH_ROOT}')
+    raise FileNotFoundError(f'No Windows ollama.exe found under {bench_root}')
 
 
 def _resolve_rustingstrata_bin(profile: dict[str, Any], prompt_bank: PromptBank) -> Path:
@@ -538,7 +561,8 @@ def _run_ollama_launch(
     ctx = int(profile.get('context_size', 131072))
     kv = str(profile.get('kv_cache_type') or profile.get('kv_encoding') or 'f16')
     port = _free_localhost_port()
-    models_dir = OLLAMA_BENCH_ROOT / 'models'
+    bench_root = _ollama_bench_root(profile)
+    models_dir = bench_root / 'models'
     models_dir.mkdir(parents=True, exist_ok=True)
     env = dict(
         os.environ,
@@ -577,7 +601,7 @@ def _run_ollama_launch(
                     raise RuntimeError('Ollama readiness timeout')
                 startup_s = round(time.monotonic() - t0, 3)
 
-                mf = OLLAMA_BENCH_ROOT / f'Modelfile-arena-{launch_dir.name}'
+                mf = bench_root / f'Modelfile-arena-{launch_dir.name}'
                 mf.write_text(f'FROM {_win_path(fixture)}\nPARAMETER num_ctx {ctx}\n')
                 subprocess.run(
                     [str(exe), 'create', model_tag, '-f', _win_path(mf)],

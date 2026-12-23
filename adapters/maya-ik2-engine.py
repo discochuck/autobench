@@ -30,10 +30,10 @@ from harness.prompt_bank import PromptBank, token_ids_sha256
 from harness.screen import measure_screen
 from harness.windows_gpu import windows_gpu
 
-DEFAULT_ROCM_IMG = 'sha256:c69f0a392000f8f9fc1897db39fcb6f684c0230d38fc847eb8a1155fcba28b02'
-DEFAULT_TOK_PY = '/home/uv/models/amd-llm/inference-optimisation/20261119-maya-xs/.venv/bin/python'
-DEFAULT_VENDOR_TERMINAL = '/home/uv/models/amd-llm/engine-update-20261130/strata-source/Strata-0.2.23/terminal'
-DEFAULT_TOK_DIR = '/home/uv/models/amd-llm/inkling-strata/tokenizer'
+DEFAULT_ROCM_IMG = os.environ.get('AUTOBENCH_ROCM_IMAGE', '')
+DEFAULT_TOK_PY = os.environ.get('AUTOBENCH_MAYA_TOK_PY', sys.executable)
+DEFAULT_VENDOR_TERMINAL = os.environ.get('AUTOBENCH_STRATA_TERMINAL', '')
+DEFAULT_TOK_DIR = os.environ.get('AUTOBENCH_INKLING_TOKENIZER_DIR', '')
 
 
 def _checked_sha256(path: Path, expected: str) -> None:
