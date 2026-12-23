@@ -1,8 +1,25 @@
 # Autobench Leaderboard
 
-Aggregated from **27** release runs, **1** ranked cross-engine arena session(s), and **3** A/A calibration baseline(s).
+Aggregated from **27** release runs, **3** ranked cross-engine arena session(s), and **3** A/A calibration baseline(s).
 
 ## Ranked Arena (Same-Session Counterbalanced Comparisons)
+
+### `track1_qwen35_128k` — `Qwen3.5-9B-Q4_K_M.gguf` (128K, tier `fast`, `arena-track1_qwen35_128k-20261223T002942Z-36be546c`)
+
+| Rank | Engine / Profile | KV | ABI | Residency | Status | 4K PP | 32K PP | 4K Dec | 32K Dec | Peak VRAM | n |
+|---:|---|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | `llama-cpp-qwen35-128k-f16` | `f16` | `linux-wsl2-rocm` | `gpu_compute_cpu_input_embed` | **qualified** | 3,405 | 3,154 | 79.7 | 71.5 | 9.60 GiB | 2 |
+| 2 | `sensenova-qwen35-128k-f16` | `f16` | `linux-wsl2-rocm` | `gpu_compute_cpu_input_embed` | **qualified** | 3,389 | 3,149 | 80.1 | 71.3 | 9.60 GiB | 2 |
+| 3 | `prism-qwen35-128k-f16` | `f16` | `linux-wsl2-rocm` | `gpu_compute_cpu_input_embed` | **qualified** | 2,983 | 2,106 | 80.4 | 71.4 | 9.55 GiB | 2 |
+| — | `ollama-qwen35-128k-f16` | `f16` | `windows-native-hip` | `gpu_compute_cpu_input_embed` | **qualified_approx** | 4,046 | 3,620 | 97.3 | 94.6 | 9.81 GiB | 2 |
+| — | `rustingstrata-qwen35-128k-f16` | `f16` | `linux-wsl2-rocm` | `residency_unverified` | **qualified_approx** | 2,133 | 1,770 | 87.5 | 77.6 | 10.18 GiB | 2 |
+
+### `track1_qwen35_36k` — `Qwen3.5-9B-Q4_K_M.gguf` (36K, tier `fast`, `arena-track1_qwen35_36k-20261223T002051Z-500bba13`)
+
+| Rank | Engine / Profile | KV | ABI | Residency | Status | 4K PP | 32K PP | 4K Dec | 32K Dec | Peak VRAM | n |
+|---:|---|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | `llama-cpp-qwen35-36k-f16` | `f16` | `linux-wsl2-rocm` | `gpu_compute_cpu_input_embed` | **qualified** | 3,405 | 3,153 | 80.4 | 71.4 | 6.68 GiB | 4 |
+| 2 | `ik-llama-qwen35-36k-f16` | `f16` | `linux-wsl2-rocm` | `residency_unverified` | **qualified** | 1,714 | 786 | 80.3 | 61.5 | 7.14 GiB | 4 |
 
 ### `track2a_inkling2_q2kxl_32k` — `Inkling-2-Mini-UD-Q2_K_XL.gguf` (36K, tier `fast`, `arena-track2a_inkling2_q2kxl_32k-20261222T234147Z-cd8e41a0`)
 

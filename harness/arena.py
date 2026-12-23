@@ -136,12 +136,12 @@ def _adapter_kind(profile: dict[str, Any]) -> str:
     cmd = ' '.join(str(x) for x in (profile.get('command') or []))
     if 'maya-ik2' in cmd:
         return 'maya_ik2'
+    if 'rustingstrata-engine.py' in cmd:
+        return 'rustingstrata'
     if 'strata-engine.py' in cmd:
         return 'strata'
     if 'ollama-engine.py' in cmd:
         return 'ollama'
-    if 'rustingstrata-engine.py' in cmd:
-        return 'rustingstrata'
     return 'llama_family'
 
 
@@ -330,6 +330,498 @@ def _run_maya_ik2_launch(
     )
 
 
+WIN_CURL = '/mnt/c/Windows/System32/curl.exe'
+WIN_TASKKILL = '/mnt/c/Windows/System32/taskkill.exe'
+OLLAMA_BENCH_ROOT = Path('/mnt/c/Users/chuck/ollama-bench')
+
+
+def _win_path(path: Path) -> str:
+    return subprocess.check_output(['wslpath', '-w', str(path)], text=True).strip()
+
+
+def _win_http_json(url: str, payload: dict[str, Any] | None = None, timeout: float = 360.0) -> dict[str, Any]:
+    data = json.dumps(payload).encode('utf-8') if payload is not None else None
+    cmd = [WIN_CURL, '-q', '-fsS', '--noproxy', '*', '--max-time', str(int(timeout))]
+    if data is not None:
+        cmd += ['-H', 'Content-Type: application/json', '--data-binary', '@-']
+    cmd.append(url)
+    proc = subprocess.run(cmd, input=data, capture_output=True, check=True, timeout=timeout + 15)
+    return json.loads(proc.stdout.decode('utf-8'))
+
+
+def _resolve_ollama_exe(profile: dict[str, Any]) -> Path:
+    baseline = profile.get('baseline') or {}
+    if baseline.get('exe') and Path(baseline['exe']).is_file():
+        return Path(baseline['exe']).resolve()
+    tag = str(baseline.get('tag') or '').strip()
+    if tag:
+        cand = OLLAMA_BENCH_ROOT / tag / 'ollama.exe'
+        if cand.is_file():
+            return cand
+    found = sorted(OLLAMA_BENCH_ROOT.glob('v*/ollama.exe'))
+    if found:
+        return found[-1]
+    raise FileNotFoundError(f'No Windows ollama.exe found under {OLLAMA_BENCH_ROOT}')
+
+
+def _resolve_rustingstrata_bin(profile: dict[str, Any], prompt_bank: PromptBank) -> Path:
+    baseline = profile.get('baseline') or {}
+    if baseline.get('binary') and Path(baseline['binary']).is_file():
+        return Path(baseline['binary']).resolve()
+    sha = str(baseline.get('binary_sha256') or '').strip()
+    artifacts = prompt_bank.root.parent / 'artifacts'
+    if sha:
+        cand = artifacts / f'rustingstrata-{sha[:16]}.bin'
+        if cand.is_file():
+            return cand
+    found = sorted(artifacts.glob('rustingstrata-*.bin'))
+    if found:
+        return found[-1]
+    raise FileNotFoundError(f'No staged rustingstrata binary found under {artifacts}')
+
+
+def _run_strata_launch(
+    profile: dict[str, Any],
+    *,
+    lengths: tuple[int, ...],
+    warmups: int,
+    reps: int,
+    decode_tokens: int,
+    launch_dir: Path,
+    prompt_bank: PromptBank,
+) -> dict[str, Any]:
+    import importlib.util
+    baseline = profile.get('baseline') or {}
+    exe_path = Path(baseline['exe']).resolve(strict=True)
+    fixture = Path(profile['fixture']).resolve(strict=True)
+    ctx = int(profile.get('context_size', 36864))
+    draft_mode = str(profile.get('draft_mode', 'off'))
+    extra_flags = [*profile.get('default_engine_flags', []), *profile.get('engine_flags', [])]
+
+    tok_key = 'inkling2-' + str(baseline.get('model_sha256') or fixture.stem)[:12]
+    maya_spec = importlib.util.spec_from_file_location('maya_ik2_tok', ROOT / 'adapters' / 'maya-ik2-engine.py')
+    maya_mod = importlib.util.module_from_spec(maya_spec)
+    assert maya_spec and maya_spec.loader
+    maya_spec.loader.exec_module(maya_mod)
+    tok_py = str(profile.get('tokenizer_python') or maya_mod.DEFAULT_TOK_PY)
+    vendor_terminal = str(profile.get('vendor_terminal') or maya_mod.DEFAULT_VENDOR_TERMINAL)
+    tok_dir = str(profile.get('tokenizer_dir') or maya_mod.DEFAULT_TOK_DIR)
+
+    toks_by_len: dict[int, tuple[list[int], str]] = {}
+    for target in lengths:
+        toks, sha, _ = prompt_bank.get_or_build_token_ids(
+            tok_key, int(target),
+            lambda n: maya_mod.build_inkling_token_ids(n, tok_py=tok_py, vendor_terminal=vendor_terminal, tokenizer_dir=tok_dir),
+            metadata={'model': fixture.name, 'tokenizer_dir': tok_dir},
+        )
+        toks_by_len[int(target)] = (toks, sha)
+
+    native_model = _win_path(fixture)
+    env = dict(os.environ, HIP_VISIBLE_DEVICES='1', STRATA_HIP_VMM='0')
+    env['WSLENV'] = ':'.join(filter(None, [env.get('WSLENV'), 'HIP_VISIBLE_DEVICES/w', 'STRATA_HIP_VMM/w']))
+    cmd = [
+        str(exe_path), '--native', native_model, '--serve',
+        '--gpu', '0', '--gpus', '1',
+        '--max-context', str(ctx), '--parallel', '1',
+        '--draft', draft_mode, *[str(x) for x in extra_flags],
+    ]
+    log_path = launch_dir / 'engine.log'
+    out: dict[str, Any] = {'status': 'failed', 'probes': {}}
+    t0 = time.monotonic()
+    with _ArenaGpuPoller() as poller:
+        with log_path.open('w') as err_f:
+            proc = subprocess.Popen(
+                cmd, cwd=exe_path.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=err_f, text=True, env=env,
+            )
+            q: queue.Queue[str | None] = queue.Queue()
+
+            def _reader() -> None:
+                assert proc.stdout is not None
+                for ln in proc.stdout:
+                    q.put(ln.strip())
+                q.put(None)
+
+            threading.Thread(target=_reader, daemon=True).start()
+
+            def _read(timeout_s: float = 360.0) -> str:
+                ln = q.get(timeout=timeout_s)
+                if ln is None:
+                    raise RuntimeError(f'strata-inkling exited early (rc={proc.poll()})')
+                if ln.startswith('ERR '):
+                    raise RuntimeError(ln)
+                return ln
+
+            def _send(s: str) -> None:
+                assert proc.stdin is not None
+                proc.stdin.write(s + '\n')
+                proc.stdin.flush()
+
+            try:
+                while not _read(300.0).startswith('READY'):
+                    pass
+                startup_s = round(time.monotonic() - t0, 3)
+
+                def _bgen(ids: list[int], sha: str, limit: int) -> dict[str, Any]:
+                    _send('BCO 0 ' + str(ids[0]))
+                    bcok = _read(120.0)
+                    if not bcok.startswith('BCOK '):
+                        raise RuntimeError(f'Strata BCO reset failed: {bcok}')
+                    _send(f'BGEN 0 {limit} slot_read=1 temperature=0 top_k=1 seed=42 ' + ','.join(map(str, ids)))
+                    while not (ln := _read(360.0)).startswith('BDONE '):
+                        pass
+                    flds = ln.split()
+                    out_n = int(flds[2])
+                    dec_ms = float(flds[4])
+                    pre_ms = float(next(x[5:] for x in flds if x.startswith('read=')))
+                    return {
+                        'prompt_n': len(ids),
+                        'cache_n': 0,
+                        'predicted_n': out_n,
+                        'prompt_per_second': (1000.0 * len(ids) / pre_ms) if pre_ms > 0 else 0.0,
+                        'predicted_per_second': (1000.0 * max(1, out_n - 1) / dec_ms) if dec_ms > 0 and out_n > 1 else 0.0,
+                        'submitted_token_ids_sha256': sha,
+                    }
+
+                probes: dict[str, Any] = {}
+                for target in lengths:
+                    ids, sha = toks_by_len[int(target)]
+                    for _ in range(warmups):
+                        _bgen(ids, sha, 2)
+                    rows = [_bgen(ids, sha, decode_tokens) for _ in range(reps)]
+                    probes[str(target)] = {
+                        'n': len(rows), 'prompt_n': int(target),
+                        'prefill_tok_s': round(statistics.median(x['prompt_per_second'] for x in rows), 2),
+                        'decode_tok_s': round(statistics.median(x['predicted_per_second'] for x in rows), 2),
+                        'samples': rows,
+                    }
+                out.update(status='qualified', startup_s=startup_s, probes=probes)
+            except Exception as exc:
+                out['error'] = str(exc)
+            finally:
+                try:
+                    _send('QUIT')
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=10)
+                except Exception:
+                    proc.kill()
+                subprocess.run([WIN_TASKKILL, '/F', '/IM', 'strata-inkling.exe'],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    log_txt = log_path.read_text(errors='replace') if log_path.is_file() else ''
+    if re.search(r'in\s+(?:host\s+)?RAM\b', log_txt, re.I) and 'embedding in pinned host RAM' not in log_txt:
+        out['residency_class'] = 'host_offloaded'
+    elif 'embedding in pinned host RAM' in log_txt:
+        out['residency_class'] = 'gpu_compute_cpu_input_embed'
+    else:
+        out['residency_class'] = 'residency_unverified'
+    out['gpu_telemetry'] = poller.summary()
+    if out['status'] == 'qualified' and not out['gpu_telemetry']['within_reserve']:
+        out['status'] = 'reserve_exceeded'
+    return out
+
+
+def _run_ollama_launch(
+    profile: dict[str, Any],
+    *,
+    lengths: tuple[int, ...],
+    warmups: int,
+    reps: int,
+    decode_tokens: int,
+    launch_dir: Path,
+    prompt_bank: PromptBank,
+) -> dict[str, Any]:
+    exe = _resolve_ollama_exe(profile)
+    fixture = Path(profile['fixture']).resolve(strict=True)
+    ctx = int(profile.get('context_size', 131072))
+    kv = str(profile.get('kv_cache_type') or profile.get('kv_encoding') or 'f16')
+    port = _free_localhost_port()
+    models_dir = OLLAMA_BENCH_ROOT / 'models'
+    models_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(
+        os.environ,
+        OLLAMA_HOST=f'127.0.0.1:{port}',
+        OLLAMA_MODELS=_win_path(models_dir),
+        OLLAMA_FLASH_ATTENTION='1',
+        OLLAMA_KV_CACHE_TYPE=kv,
+        OLLAMA_CONTEXT_LENGTH=str(ctx),
+        OLLAMA_NUM_PARALLEL='1',
+        OLLAMA_KEEP_ALIVE='5m',
+    )
+    env['WSLENV'] = ':'.join(filter(None, [
+        env.get('WSLENV'),
+        'OLLAMA_HOST/w', 'OLLAMA_MODELS/w', 'OLLAMA_FLASH_ATTENTION/w',
+        'OLLAMA_KV_CACHE_TYPE/w', 'OLLAMA_CONTEXT_LENGTH/w',
+        'OLLAMA_NUM_PARALLEL/w', 'OLLAMA_KEEP_ALIVE/w',
+    ]))
+    base = f'http://127.0.0.1:{port}'
+    model_tag = f'bench-arena-{os.getpid()}'
+    log_path = launch_dir / 'server.log'
+    out: dict[str, Any] = {'status': 'failed', 'probes': {}}
+    t0 = time.monotonic()
+    with _ArenaGpuPoller() as poller:
+        with log_path.open('w') as log_f:
+            proc = subprocess.Popen([str(exe), 'serve'], cwd=exe.parent, stdout=log_f, stderr=subprocess.STDOUT, env=env)
+            try:
+                for _ in range(90):
+                    if proc.poll() is not None:
+                        raise RuntimeError(f'ollama serve exited early (rc={proc.returncode})')
+                    try:
+                        _win_http_json(base + '/api/tags', timeout=3)
+                        break
+                    except Exception:
+                        time.sleep(0.5)
+                else:
+                    raise RuntimeError('Ollama readiness timeout')
+                startup_s = round(time.monotonic() - t0, 3)
+
+                mf = OLLAMA_BENCH_ROOT / f'Modelfile-arena-{launch_dir.name}'
+                mf.write_text(f'FROM {_win_path(fixture)}\nPARAMETER num_ctx {ctx}\n')
+                subprocess.run(
+                    [str(exe), 'create', model_tag, '-f', _win_path(mf)],
+                    cwd=exe.parent, env=env, check=True, timeout=300,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+
+                cal_key = f'ollama-{fixture.stem}'
+                probes: dict[str, Any] = {}
+                for target in lengths:
+                    def _make_text(est_n: int, L: int = int(target)) -> str:
+                        doc, _ = bench_prompts.document(est_n, seed=L + 42, needles=1)
+                        return f'[cal-{L}] {doc}'
+
+                    def _measure_tok(txt: str) -> int:
+                        rr = _win_http_json(base + '/api/generate', {
+                            'model': model_tag, 'prompt': txt, 'stream': False, 'think': False,
+                            'options': {'num_predict': 1, 'temperature': 0, 'top_k': 1, 'seed': 42, 'num_ctx': ctx},
+                        }, timeout=300)
+                        return int(rr['prompt_eval_count'])
+
+                    cal = prompt_bank.get_or_build_calibrated_text(
+                        cal_key, int(target), _make_text, _measure_tok,
+                        variant='bench', tolerance_frac=0.015,
+                    )
+                    est_n = int(cal['estimate_arg'])
+                    for w in range(warmups):
+                        doc, _ = bench_prompts.document(est_n, seed=int(target) + 100 + w, needles=1)
+                        _win_http_json(base + '/api/generate', {
+                            'model': model_tag, 'prompt': f'[warm-{target}-{w}] {doc}',
+                            'stream': False, 'think': False,
+                            'options': {'num_predict': 4, 'temperature': 0, 'top_k': 1, 'seed': 42, 'num_ctx': ctx},
+                        }, timeout=360)
+                    rows = []
+                    for r_idx in range(reps):
+                        doc, _ = bench_prompts.document(est_n, seed=int(target) + 200 + r_idx, needles=1)
+                        r = _win_http_json(base + '/api/generate', {
+                            'model': model_tag, 'prompt': f'[rep-{target}-{r_idx}] {doc}',
+                            'stream': False, 'think': False,
+                            'options': {'num_predict': decode_tokens, 'temperature': 0, 'top_k': 1, 'seed': 42, 'num_ctx': ctx},
+                        }, timeout=360)
+                        pn = int(r.get('prompt_eval_count') or 0)
+                        pd = (r.get('prompt_eval_duration') or 1) / 1e9
+                        en = int(r.get('eval_count') or 0)
+                        ed = (r.get('eval_duration') or 1) / 1e9
+                        rows.append({
+                            'prompt_n': pn,
+                            'predicted_n': en,
+                            'prompt_per_second': pn / pd if pd > 0 else 0.0,
+                            'predicted_per_second': en / ed if ed > 0 else 0.0,
+                        })
+                    probes[str(target)] = {
+                        'n': len(rows),
+                        'prompt_n': int(statistics.median(x['prompt_n'] for x in rows)),
+                        'prefill_tok_s': round(statistics.median(x['prompt_per_second'] for x in rows), 2),
+                        'decode_tok_s': round(statistics.median(x['predicted_per_second'] for x in rows), 2),
+                        'samples': rows,
+                    }
+                out.update(status='qualified_approx', startup_s=startup_s, probes=probes)
+            except Exception as exc:
+                out['error'] = str(exc)
+            finally:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=10)
+                except Exception:
+                    proc.kill()
+                subprocess.run([WIN_TASKKILL, '/F', '/IM', 'ollama.exe'],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    log_txt = log_path.read_text(errors='replace') if log_path.is_file() else ''
+    parsed_res = parse_placement_and_residency(log_txt, engine='ollama')
+    out['placement'] = parsed_res['placement']
+    out['residency_class'] = parsed_res['residency_class']
+    out['gpu_telemetry'] = poller.summary()
+    if out['status'].startswith('qualified') and not out['gpu_telemetry']['within_reserve']:
+        out['status'] = 'reserve_exceeded'
+    return out
+
+
+def _run_rustingstrata_launch(
+    profile: dict[str, Any],
+    *,
+    lengths: tuple[int, ...],
+    warmups: int,
+    reps: int,
+    decode_tokens: int,
+    launch_dir: Path,
+    prompt_bank: PromptBank,
+) -> dict[str, Any]:
+    binary_path = _resolve_rustingstrata_bin(profile, prompt_bank)
+    fixture = Path(profile['fixture']).resolve(strict=True)
+    ctx = int(profile.get('context_size', 131072))
+    image = str(profile.get('image') or (profile.get('baseline') or {}).get('image') or '')
+    if not image:
+        raise RuntimeError(f'Profile {profile.get("profile_id")} lacks a pinned Docker image')
+    extra_flags = [*profile.get('default_engine_flags', []), *profile.get('engine_flags', [])]
+    port = _free_localhost_port()
+    cname = f'autobench-arena-rs-{launch_dir.name}'
+    _docker_rm(cname)
+    cache_dir = prompt_bank.root.parent / 'artifacts' / 'rustingstrata-cache'
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        'docker', 'run', '--pull', 'never', '-d', '--name', cname,
+        '--memory', '19g', '--memory-swap', '19g', '--device', '/dev/dxg',
+        '-e', 'HSA_ENABLE_DXG_DETECTION=1',
+        '-e', 'LD_LIBRARY_PATH=/opt/rocm/lib',
+        '-v', '/usr/lib/wsl/lib/libdxcore.so:/usr/lib/libdxcore.so:ro',
+        '-v', f'{binary_path}:/usr/local/bin/rustingstrata:ro',
+        '-v', f'{fixture}:/weights/model.gguf:ro',
+        '-v', f'{cache_dir}:/root/.cache/rusting_strata',
+        '-p', f'127.0.0.1:{port}:8080',
+    ]
+    if lf := os.environ.get('LABFLOW_JOB'):
+        cmd += ['--label', f'labflow.job={lf}']
+    cmd += [
+        '--entrypoint', '/usr/local/bin/rustingstrata', image,
+        'serve', '--model', '/weights/model.gguf', '--gpu', '--backend', 'hip',
+        '--ctx', str(ctx), '--addr', '0.0.0.0:8080', '--no-webui',
+        '--think', 'false', '--cache-ram', '0', '--alias', 'bench-model',
+        *[str(x) for x in extra_flags],
+    ]
+    base_url = f'http://127.0.0.1:{port}'
+    out: dict[str, Any] = {'status': 'failed', 'probes': {}}
+    t0 = time.monotonic()
+
+    def _stream_chat(model_id: str, prompt_text: str, max_tokens: int) -> dict[str, Any]:
+        payload = {
+            'model': model_id,
+            'messages': [{'role': 'user', 'content': prompt_text}],
+            'max_tokens': max_tokens,
+            'temperature': 0, 'top_k': 1, 'seed': 42,
+            'stream': True,
+            'stream_options': {'include_usage': True},
+            'chat_template_kwargs': {'enable_thinking': False},
+        }
+        req = Request(
+            base_url + '/v1/chat/completions',
+            data=json.dumps(payload).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+        )
+        start = time.monotonic()
+        first = None
+        usage: dict[str, Any] = {}
+        timings: dict[str, Any] = {}
+        with urlopen(req, timeout=600) as resp:
+            for raw in resp:
+                if not raw.startswith(b'data:'):
+                    continue
+                chunk = raw[5:].strip()
+                if not chunk or chunk == b'[DONE]':
+                    continue
+                ev = json.loads(chunk)
+                if ev.get('error'):
+                    raise RuntimeError(str(ev['error']))
+                if ev.get('usage'):
+                    usage = ev['usage']
+                if ev.get('timings'):
+                    timings = ev['timings']
+                for ch in ev.get('choices') or []:
+                    d = ch.get('delta') or {}
+                    if (d.get('content') or '') or (d.get('reasoning_content') or ''):
+                        if first is None:
+                            first = time.monotonic() - start
+        wall = time.monotonic() - start
+        if first is None:
+            first = wall
+        pn = int(timings.get('prompt_n') or usage.get('prompt_tokens') or 0)
+        en = int(timings.get('predicted_n') or usage.get('completion_tokens') or 0)
+        p_ms = float(timings.get('prompt_ms') or (first * 1000.0))
+        d_ms = float(timings.get('predicted_ms') or max(1.0, (wall - first) * 1000.0))
+        pp = float(timings.get('prompt_per_second') or (1000.0 * pn / p_ms if p_ms > 0 else 0.0))
+        tg = float(timings.get('predicted_per_second') or (1000.0 * max(1, en - 1) / d_ms if en > 1 and d_ms > 0 else 0.0))
+        return {'prompt_n': pn, 'predicted_n': en, 'prompt_per_second': pp, 'predicted_per_second': tg}
+
+    with _ArenaGpuPoller() as poller:
+        try:
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, timeout=60)
+            deadline = time.monotonic() + 360
+            model_id = 'bench-model'
+            while time.monotonic() < deadline:
+                st = subprocess.run(['docker', 'inspect', '--format', '{{.State.Running}}', cname],
+                                    capture_output=True, text=True).stdout.strip()
+                if st != 'true':
+                    logs = subprocess.run(['docker', 'logs', cname], capture_output=True, text=True)
+                    (launch_dir / 'server.log').write_text(logs.stdout + logs.stderr)
+                    raise RuntimeError('RustingStrata exited during startup: ' + (logs.stdout + logs.stderr)[-600:])
+                try:
+                    models = _http_json(base_url + '/v1/models', timeout=5).get('data') or []
+                    if models:
+                        model_id = models[0]['id']
+                        break
+                except Exception:
+                    pass
+                time.sleep(1.0)
+            else:
+                raise RuntimeError('RustingStrata readiness timeout')
+            startup_s = round(time.monotonic() - t0, 3)
+
+            cal_key = f'rustingstrata-{fixture.stem}'
+            probes: dict[str, Any] = {}
+            for target in lengths:
+                def _make_text(est_n: int, L: int = int(target)) -> str:
+                    doc, _ = bench_prompts.document(est_n, seed=L + 55, needles=1)
+                    return f'[rs-cal-{L}] {doc}'
+
+                def _measure_tok(txt: str) -> int:
+                    r = _http_json(base_url + '/tokenize', {'content': txt, 'add_special': False, 'parse_special': True}, timeout=60)
+                    return len(r['tokens'])
+
+                cal = prompt_bank.get_or_build_calibrated_text(
+                    cal_key, int(target), _make_text, _measure_tok,
+                    variant='bench', tolerance_frac=0.015,
+                )
+                est_n = int(cal['estimate_arg'])
+                for w in range(warmups):
+                    doc, _ = bench_prompts.document(est_n, seed=int(target) + 300 + w, needles=1)
+                    _stream_chat(model_id, f'[rs-warm-{target}-{w}] {doc}', 4)
+                rows = []
+                for r_idx in range(reps):
+                    doc, _ = bench_prompts.document(est_n, seed=int(target) + 400 + r_idx, needles=1)
+                    rows.append(_stream_chat(model_id, f'[rs-rep-{target}-{r_idx}] {doc}', decode_tokens))
+                probes[str(target)] = {
+                    'n': len(rows),
+                    'prompt_n': int(statistics.median(x['prompt_n'] for x in rows)),
+                    'prefill_tok_s': round(statistics.median(x['prompt_per_second'] for x in rows), 2),
+                    'decode_tok_s': round(statistics.median(x['predicted_per_second'] for x in rows), 2),
+                    'samples': rows,
+                }
+            out.update(status='qualified_approx', startup_s=startup_s, probes=probes, residency_class='residency_unverified')
+        except Exception as exc:
+            out['error'] = str(exc)
+        finally:
+            logs = subprocess.run(['docker', 'logs', cname], capture_output=True, text=True)
+            if logs.stdout or logs.stderr:
+                (launch_dir / 'server.log').write_text(logs.stdout + logs.stderr)
+            _docker_rm(cname)
+
+    out['gpu_telemetry'] = poller.summary()
+    if out['status'].startswith('qualified') and not out['gpu_telemetry']['within_reserve']:
+        out['status'] = 'reserve_exceeded'
+    return out
+
+
 def _default_arm_runner(
     profile: dict[str, Any],
     *,
@@ -351,6 +843,21 @@ def _default_arm_runner(
             profile, lengths=lengths, warmups=warmups, reps=reps,
             decode_tokens=decode_tokens, launch_dir=launch_dir, prompt_bank=prompt_bank,
         )
+    if kind == 'strata':
+        return _run_strata_launch(
+            profile, lengths=lengths, warmups=warmups, reps=reps,
+            decode_tokens=decode_tokens, launch_dir=launch_dir, prompt_bank=prompt_bank,
+        )
+    if kind == 'ollama':
+        return _run_ollama_launch(
+            profile, lengths=lengths, warmups=warmups, reps=reps,
+            decode_tokens=decode_tokens, launch_dir=launch_dir, prompt_bank=prompt_bank,
+        )
+    if kind == 'rustingstrata':
+        return _run_rustingstrata_launch(
+            profile, lengths=lengths, warmups=warmups, reps=reps,
+            decode_tokens=decode_tokens, launch_dir=launch_dir, prompt_bank=prompt_bank,
+        )
     raise NotImplementedError(f'Arena direct launch runner for adapter kind {kind!r} is not configured yet')
 
 
@@ -368,7 +875,30 @@ def _render_arena_cards_and_report(arena_dir: Path, payload: dict[str, Any]) -> 
         'host_offloaded': 'host offloaded', 'residency_unverified': 'unverified',
     }
 
-    cols = [a['profile_id'] for a in arms]
+    def _short_label(arm: dict[str, Any]) -> str:
+        pid = str(arm['profile_id'])
+        if len(arms) <= 3:
+            return pid
+        mapping = {
+            'llama-cpp-': 'llama.cpp',
+            'ik-llama-': 'ik_llama',
+            'prism-': 'Prism',
+            'sensenova-': 'SenseNova',
+            'maya-ik2-': 'Maya ik2',
+            'strata-': 'Strata',
+            'ollama-': 'Ollama',
+            'rustingstrata-': 'RustingStrata',
+        }
+        for pref, nice in mapping.items():
+            if pid.startswith(pref):
+                suffix = ' (fp8)' if pid.endswith('-fp8') else (' (approx)' if arm.get('status') == 'qualified_approx' else '')
+                return nice + suffix
+        return pid
+
+    raw_cols = [a['profile_id'] for a in arms]
+    card_cols = [_short_label(a) for a in arms]
+    if len(set(card_cols)) != len(card_cols):
+        card_cols = raw_cols
     def _m(arm, L, key):
         p = (arm.get('probes') or {}).get(str(L))
         return p.get(key) if p else None
@@ -379,7 +909,7 @@ def _render_arena_cards_and_report(arena_dir: Path, payload: dict[str, Any]) -> 
     # Overview card
     ov_rows = [
         benchmark_card.row(
-            a['profile_id'],
+            card_cols[idx],
             [
                 _SL.get(a['status'], a['status']),
                 _RL.get(a.get('residency_class'), 'unverified'),
@@ -387,9 +917,9 @@ def _render_arena_cards_and_report(arena_dir: Path, payload: dict[str, Any]) -> 
                 a.get('prefill_32k') if a.get('prefill_32k') is not None else a.get('prefill_4k'),
                 a.get('decode_32k') if a.get('decode_32k') is not None else a.get('decode_4k'),
             ],
-            note=f"{a.get('kv_encoding', 'f16')} KV · {a.get('os_driver_abi', 'unknown')} · blocks={payload['blocks']}",
+            note=f"{a['profile_id']} · {a.get('kv_encoding', 'f16')} KV · {a.get('os_driver_abi', 'unknown')}",
         )
-        for a in arms
+        for idx, a in enumerate(arms)
     ]
     benchmark_card.save_card(cards_dir / 'overview', {
         'schema_version': 1,
@@ -422,7 +952,7 @@ def _render_arena_cards_and_report(arena_dir: Path, payload: dict[str, Any]) -> 
             {
                 **benchmark_card.table(
                     'Prefill throughput', 'tok/s · cold populated input context',
-                    cols,
+                    card_cols,
                     [benchmark_card.row(f'{L:,} tok', [_m(a, L, 'prefill_tok_s') for a in arms],
                                         counts=[_n(a, L) for a in arms]) for L in lengths],
                     digits=1,
@@ -432,7 +962,7 @@ def _render_arena_cards_and_report(arena_dir: Path, payload: dict[str, Any]) -> 
             {
                 **benchmark_card.table(
                     'Decode throughput', f'tok/s · {payload["decode_tokens"]}-token post-prefill decode',
-                    cols,
+                    card_cols,
                     [benchmark_card.row(f'{L:,} tok', [_m(a, L, 'decode_tok_s') for a in arms],
                                         counts=[_n(a, L) for a in arms]) for L in lengths],
                     digits=2,
@@ -442,7 +972,7 @@ def _render_arena_cards_and_report(arena_dir: Path, payload: dict[str, Any]) -> 
             {
                 **benchmark_card.table(
                     'Startup, VRAM & Residency', 'Median launch startup (s), max peak VRAM (MiB), observed residency & status',
-                    cols,
+                    card_cols,
                     [
                         benchmark_card.row('Startup (s)', [a.get('startup_s') for a in arms]),
                         benchmark_card.row('Peak VRAM (MiB)', [a.get('gpu_peak_mib') for a in arms]),
@@ -479,8 +1009,8 @@ def _render_arena_cards_and_report(arena_dir: Path, payload: dict[str, Any]) -> 
         '',
         '## Results Table',
         '',
-        '| Populated Input | ' + ' | '.join(cols) + ' |',
-        '|---|' + '|'.join(['---'] * len(cols)) + '|',
+        '| Populated Input | ' + ' | '.join(raw_cols) + ' |',
+        '|---|' + '|'.join(['---'] * len(raw_cols)) + '|',
     ]
     for L in lengths:
         md.append(f'| **{L:,} tok — Prefill (tok/s)** | ' + ' | '.join(f"{_fmt(_m(a, L, 'prefill_tok_s'))} (`n={_n(a, L) or 0}`)" for a in arms) + ' |')

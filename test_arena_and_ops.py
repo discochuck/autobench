@@ -51,6 +51,37 @@ class Pillar1ArenaAndLeaderboardTests(unittest.TestCase):
         self.assertEqual([s['profile_id'] for s in sched], ['a', 'b', 'c', 'c', 'b', 'a'])
         self.assertEqual([s['block'] for s in sched], [1, 1, 1, 2, 2, 2])
 
+    def test_arena_adapter_dispatch_covers_all_eight_engines(self):
+        for cmd, expected_kind, fn_name in [
+            (['python3', 'adapters/gguf-model.py'], 'llama_family', '_run_llama_family_launch'),
+            (['python3', 'adapters/maya-ik2-engine.py', 'run'], 'maya_ik2', '_run_maya_ik2_launch'),
+            (['python3', 'adapters/strata-engine.py', 'run'], 'strata', '_run_strata_launch'),
+            (['python3', 'adapters/ollama-engine.py', 'run'], 'ollama', '_run_ollama_launch'),
+            (['python3', 'adapters/rustingstrata-engine.py', 'run'], 'rustingstrata', '_run_rustingstrata_launch'),
+        ]:
+            prof = {'profile_id': expected_kind, 'command': cmd}
+            self.assertEqual(arena._adapter_kind(prof), expected_kind)
+            with patch.object(arena, fn_name, return_value={'status': 'qualified', 'probes': {}}) as mocked:
+                res = arena._default_arm_runner(
+                    prof, lengths=(4096,), warmups=1, reps=2, decode_tokens=64,
+                    launch_dir=Path('/tmp'), prompt_bank=prompt_bank.PromptBank(Path('/tmp')),
+                )
+                self.assertEqual(res['status'], 'qualified')
+                mocked.assert_called_once()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            art = root / 'artifacts'
+            art.mkdir()
+            fake_rs = art / 'rustingstrata-2f1e142568beb92c.bin'
+            fake_rs.write_bytes(b'ELF')
+            pb = prompt_bank.PromptBank(root / 'prompt-bank')
+            resolved = arena._resolve_rustingstrata_bin(
+                {'baseline': {'binary_sha256': '2f1e142568beb92cd5c4c2e058687b2d13cf80dd69cbbb3f890bb7619cd1c0c8'}},
+                pb,
+            )
+            self.assertEqual(resolved, fake_rs)
+
     def test_run_arena_generates_receipt_cards_report_and_split_leaderboard(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
